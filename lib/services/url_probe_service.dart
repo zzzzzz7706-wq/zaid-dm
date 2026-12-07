@@ -1,0 +1,190 @@
+import 'package:dio/dio.dart';
+
+import '../core/utils/formatters.dart';
+import '../domain/models/file_category.dart';
+import '../domain/models/url_probe_result.dart';
+
+class UrlProbeService {
+  final Dio _dio = Dio(
+    BaseOptions(
+      connectTimeout: const Duration(seconds: 12),
+      receiveTimeout: const Duration(seconds: 12),
+      followRedirects: true,
+      maxRedirects: 6,
+      headers: const {
+        'User-Agent':
+            'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+      },
+    ),
+  );
+
+  Future<UrlProbeResult> probeUrl(
+    String rawUrl, {
+    Map<String, String>? customHeaders,
+    CancelToken? cancelToken,
+  }) async {
+    final trimmedUrl = rawUrl.trim();
+    String resolvedUrl = trimmedUrl;
+    int totalBytes = 0;
+    bool supportsRange = false;
+    String? mimeType;
+    String? dispositionName;
+
+    final mergedHeaders = <String, dynamic>{
+      if (customHeaders != null) ...customHeaders,
+    };
+
+    // Step 1: Probe with Range: bytes=0-0 (most reliable way to detect both size & Range support)
+    try {
+      final response = await _dio.get<ResponseBody>(
+        trimmedUrl,
+        cancelToken: cancelToken,
+        options: Options(
+          responseType: ResponseType.stream,
+          headers: {
+            ...mergedHeaders,
+            'Range': 'bytes=0-0',
+          },
+          validateStatus: (status) => status != null && status < 400,
+        ),
+      );
+
+      // Immediately close stream body so we don't download full payload during probe
+      await response.data?.stream.listen((_) {}).cancel();
+
+      resolvedUrl = response.realUri.toString();
+      final headers = response.headers;
+      mimeType = headers.value('content-type')?.split(';').first.trim();
+      dispositionName = _parseContentDisposition(
+        headers.value('content-disposition'),
+      );
+
+      final contentRange = headers.value('content-range');
+      final acceptRanges = headers.value('accept-ranges')?.toLowerCase();
+
+      if (response.statusCode == 206 || contentRange != null) {
+        supportsRange = true;
+        if (contentRange != null && contentRange.contains('/')) {
+          final totalPart = contentRange.split('/').last.trim();
+          totalBytes = int.tryParse(totalPart) ?? 0;
+        }
+      } else {
+        supportsRange = acceptRanges == 'bytes';
+        totalBytes =
+            int.tryParse(headers.value('content-length') ?? '') ?? 0;
+      }
+    } catch (_) {
+      // Step 2: Fallback to HEAD request if Range GET is rejected
+      try {
+        final headResp = await _dio.head<void>(
+          trimmedUrl,
+          cancelToken: cancelToken,
+          options: Options(
+            headers: mergedHeaders,
+            validateStatus: (status) => status != null && status < 400,
+          ),
+        );
+        resolvedUrl = headResp.realUri.toString();
+        final headers = headResp.headers;
+        mimeType = headers.value('content-type')?.split(';').first.trim();
+        dispositionName = _parseContentDisposition(
+          headers.value('content-disposition'),
+        );
+        supportsRange =
+            headers.value('accept-ranges')?.toLowerCase() == 'bytes';
+        totalBytes =
+            int.tryParse(headers.value('content-length') ?? '') ?? 0;
+      } catch (_) {}
+    }
+
+    final fileName = _deriveFileName(
+      resolvedUrl: resolvedUrl,
+      dispositionName: dispositionName,
+      mimeType: mimeType,
+    );
+    final category = FileCategory.detect(
+      fileName: fileName,
+      mimeType: mimeType,
+    );
+
+    return UrlProbeResult(
+      resolvedUrl: resolvedUrl,
+      fileName: fileName,
+      totalBytes: totalBytes,
+      supportsRange: supportsRange && totalBytes > 0,
+      mimeType: mimeType,
+      category: category,
+    );
+  }
+
+  String? _parseContentDisposition(String? header) {
+    if (header == null || header.isEmpty) return null;
+
+    // RFC 5987 filename*=UTF-8''...
+    final utf8Match = RegExp(
+      r"filename\*=UTF-8''([^;\s]+)",
+      caseSensitive: false,
+    ).firstMatch(header);
+    if (utf8Match != null) {
+      return Uri.decodeFull(utf8Match.group(1)!);
+    }
+
+    final quotedMatch = RegExp(
+      r'filename="([^"]+)"',
+      caseSensitive: false,
+    ).firstMatch(header);
+    if (quotedMatch != null) {
+      return quotedMatch.group(1);
+    }
+
+    final plainMatch = RegExp(
+      r'filename=([^;\s]+)',
+      caseSensitive: false,
+    ).firstMatch(header);
+    return plainMatch?.group(1);
+  }
+
+  String _deriveFileName({
+    required String resolvedUrl,
+    String? dispositionName,
+    String? mimeType,
+  }) {
+    String candidate = dispositionName ?? '';
+    if (candidate.isEmpty) {
+      final uri = Uri.tryParse(resolvedUrl);
+      if (uri != null && uri.pathSegments.isNotEmpty) {
+        candidate = Uri.decodeComponent(uri.pathSegments.last);
+      }
+    }
+
+    candidate = Formatters.sanitizeFileName(candidate);
+    if (!candidate.contains('.')) {
+      final ext = _extensionFromMime(mimeType);
+      if (ext != null) {
+        candidate = '$candidate.$ext';
+      }
+    }
+    return candidate;
+  }
+
+  String? _extensionFromMime(String? mime) {
+    if (mime == null) return null;
+    const map = {
+      'video/mp4': 'mp4',
+      'video/webm': 'webm',
+      'video/x-matroska': 'mkv',
+      'application/vnd.apple.mpegurl': 'm3u8',
+      'audio/mpeg': 'mp3',
+      'audio/mp4': 'm4a',
+      'audio/aac': 'aac',
+      'audio/ogg': 'ogg',
+      'application/vnd.android.package-archive': 'apk',
+      'application/pdf': 'pdf',
+      'application/zip': 'zip',
+      'application/x-rar-compressed': 'rar',
+      'application/x-7z-compressed': '7z',
+      'application/gzip': 'gz',
+    };
+    return map[mime.toLowerCase()];
+  }
+}

@@ -1,0 +1,59 @@
+name: Build Zaid DM Release APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    name: Build Release APK (Zaid DM)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter (Latest Stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Generate Android Wrapper & Default Launcher Icons
+        run: |
+          mkdir -p /tmp/zaid_android_backup
+          cp android/settings.gradle /tmp/zaid_android_backup/settings.gradle
+          cp android/build.gradle /tmp/zaid_android_backup/build.gradle
+          cp android/gradle.properties /tmp/zaid_android_backup/gradle.properties
+          cp android/gradle/wrapper/gradle-wrapper.properties /tmp/zaid_android_backup/gradle-wrapper.properties
+          cp android/app/build.gradle /tmp/zaid_android_backup/app_build.gradle
+          cp android/app/src/main/AndroidManifest.xml /tmp/zaid_android_backup/AndroidManifest.xml
+          flutter create --platforms=android --org com.zaiddm --project-name zaid_dm .
+          rm -f android/settings.gradle.kts android/build.gradle.kts android/app/build.gradle.kts
+          cp /tmp/zaid_android_backup/settings.gradle android/settings.gradle
+          cp /tmp/zaid_android_backup/build.gradle android/build.gradle
+          cp /tmp/zaid_android_backup/gradle.properties android/gradle.properties
+          cp /tmp/zaid_android_backup/gradle-wrapper.properties android/gradle/wrapper/gradle-wrapper.properties
+          cp /tmp/zaid_android_backup/app_build.gradle android/app/build.gradle
+          cp /tmp/zaid_android_backup/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+
+      - name: Install Flutter Dependencies
+        run: flutter pub get
+
+      - name: Build Release APK
+        run: flutter build apk --release
+
+      - name: Upload Zaid-DM-APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zaid-DM-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
