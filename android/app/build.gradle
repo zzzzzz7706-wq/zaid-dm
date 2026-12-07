@@ -16,7 +16,7 @@ def flutterVersionName = localProperties.getProperty("flutter.versionName") ?: "
 
 android {
     namespace = "com.zaiddm.app"
-    compileSdk = Math.max(flutter.compileSdkVersion, 36)
+    compileSdk = Math.max(flutter.compileSdkVersion, 37)
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
@@ -31,7 +31,7 @@ android {
     defaultConfig {
         applicationId = "com.zaiddm.app"
         minSdk = Math.max(flutter.minSdkVersion, 24)
-        targetSdk = 35
+        targetSdk = 36
         versionCode = flutterVersionCode.toInteger()
         versionName = flutterVersionName
         multiDexEnabled = true
@@ -51,10 +51,10 @@ flutter {
     source = "../.."
 }
 
-dependencies {}
-
 kotlin {
     compilerOptions {
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }
 }
+
+dependencies {}
