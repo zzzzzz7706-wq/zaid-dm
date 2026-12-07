@@ -46,7 +46,10 @@ jobs:
           cp /tmp/zaid_android_backup/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
 
       - name: Install Flutter Dependencies
-        run: flutter pub get
+        run: |
+          flutter pub get
+          find "$PUB_CACHE" -path "*/android/build.gradle" -exec sed -i "s/proguard-android\.txt/proguard-android-optimize.txt/g" {} +
+          find "$PUB_CACHE" -path "*flutter_inappwebview_android*/android/build.gradle" -exec sed -i "s/minifyEnabled true/minifyEnabled false/g; s/compileSdk 34/compileSdk 36/g" {} +
 
       - name: Build Release APK
         run: flutter build apk --release
