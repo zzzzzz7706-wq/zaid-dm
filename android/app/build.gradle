@@ -35,14 +35,20 @@ android {
         versionCode = flutterVersionCode.toInteger()
         versionName = flutterVersionName
         multiDexEnabled = true
+
+        // 64-bit ARM architecture only for lightweight, fast modern Android devices
+        ndk {
+            abiFilters "arm64-v8a"
+        }
     }
 
     buildTypes {
         release {
             // Temporary debug signing fallback when no keystore is configured so APK installs directly
             signingConfig = signingConfigs.debug
-            minifyEnabled = false
-            shrinkResources = false
+            minifyEnabled = true
+            shrinkResources = true
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
         }
     }
 }

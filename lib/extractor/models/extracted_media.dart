@@ -45,22 +45,26 @@ class MediaQualityOption {
   final String id;
   final String label;
   final String badge;
+  final String formatLabel;
   final String directUrl;
   final String extension;
   final int expectedBytes;
   final bool isAudioOnly;
+  final bool supportsMultiChunk;
   final Map<String, String> headers;
 
   const MediaQualityOption({
     required this.id,
     required this.label,
     required this.badge,
+    String? formatLabel,
     required this.directUrl,
     required this.extension,
     this.expectedBytes = 0,
     this.isAudioOnly = false,
+    this.supportsMultiChunk = true,
     this.headers = const {},
-  });
+  }) : formatLabel = formatLabel ?? extension;
 
   FileCategory get category =>
       isAudioOnly ? FileCategory.audio : FileCategory.video;
@@ -84,4 +88,10 @@ class ExtractedMediaInfo {
     this.duration,
     required this.qualities,
   });
+
+  List<MediaQualityOption> get videoQualities =>
+      qualities.where((q) => !q.isAudioOnly).toList(growable: false);
+
+  List<MediaQualityOption> get audioQualities =>
+      qualities.where((q) => q.isAudioOnly).toList(growable: false);
 }

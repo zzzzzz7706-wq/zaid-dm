@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Upper Royal Blue "Z" Stroke -->
+    <path
+        android:fillColor="#1565C0"
+        android:pathData="M28,26 H76 V35 L56,55 H41 L60,36 H28 Z" />
+
+    <!-- Lower Vibrant Orange Arch & Base of "Z" -->
+    <path
+        android:fillColor="#FF6D00"
+        android:pathData="M30,73 C38,59 50,54 62,55 C53,58 46,64 42,71 H64 L71,80 H30 Z" />
+
+    <!-- Deep Navy Curved Download Arrow -->
+    <path
+        android:fillColor="#0A3264"
+        android:pathData="M58,54 C71,54 80,62 81,74 H86 L77,84 L68,74 H73 C72,64 66,58 58,54 Z" />
+
+    <!-- Video Play Badge Accent -->
+    <path
+        android:fillColor="#1565C0"
+        android:pathData="M69,43 C69,41.3 70.3,40 72,40 H78 C79.7,40 81,41.3 81,43 V47 C81,48.7 79.7,50 78,50 H72 C70.3,50 69,48.7 69,47 Z" />
+    <path
+        android:fillColor="#FF6D00"
+        android:pathData="M73.5,42.5 L77.5,45 L73.5,47.5 Z" />
+
+    <!-- Music Note Accent -->
+    <path
+        android:fillColor="#FF6D00"
+        android:pathData="M85,40 L91,38.5 V46.5 C91,47.9 89.9,49 88.5,49 C87.1,49 86,47.9 86,46.5 C86,45.3 87,44.3 88.2,44.1 V41.2 L85.8,41.8 V47.5 C85.8,48.9 84.7,50 83.3,50 C81.9,50 80.8,48.9 80.8,47.5 C80.8,46.1 81.9,45 83.3,45 C83.8,45 84.2,45.1 84.6,45.3 V40 Z" />
+</vector>

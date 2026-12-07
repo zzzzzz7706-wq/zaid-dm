@@ -8,7 +8,7 @@ on:
 
 jobs:
   build-android-apk:
-    name: Build Release APK (Zaid DM)
+    name: Build Release APK (Zaid DM - 64-bit)
     runs-on: ubuntu-latest
 
     steps:
@@ -28,15 +28,17 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Generate Android Wrapper & Default Launcher Icons
+      - name: Generate Android Wrapper & Preserve Adaptive Icons
         run: |
-          mkdir -p /tmp/zaid_android_backup
+          mkdir -p /tmp/zaid_android_backup/res
           cp android/settings.gradle /tmp/zaid_android_backup/settings.gradle
           cp android/build.gradle /tmp/zaid_android_backup/build.gradle
           cp android/gradle.properties /tmp/zaid_android_backup/gradle.properties
           cp android/gradle/wrapper/gradle-wrapper.properties /tmp/zaid_android_backup/gradle-wrapper.properties
           cp android/app/build.gradle /tmp/zaid_android_backup/app_build.gradle
+          cp android/app/proguard-rules.pro /tmp/zaid_android_backup/proguard-rules.pro
           cp android/app/src/main/AndroidManifest.xml /tmp/zaid_android_backup/AndroidManifest.xml
+          cp -r android/app/src/main/res/* /tmp/zaid_android_backup/res/
           flutter create --no-pub --platforms=android --org com.zaiddm --project-name zaid_dm .
           rm -rf android/settings.gradle.kts android/build.gradle.kts android/app/build.gradle.kts android/app/src/main/kotlin/com/zaiddm/zaid_dm test/widget_test.dart
           cp /tmp/zaid_android_backup/settings.gradle android/settings.gradle
@@ -44,16 +46,22 @@ jobs:
           cp /tmp/zaid_android_backup/gradle.properties android/gradle.properties
           cp /tmp/zaid_android_backup/gradle-wrapper.properties android/gradle/wrapper/gradle-wrapper.properties
           cp /tmp/zaid_android_backup/app_build.gradle android/app/build.gradle
+          cp /tmp/zaid_android_backup/proguard-rules.pro android/app/proguard-rules.pro
           cp /tmp/zaid_android_backup/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          cp -r /tmp/zaid_android_backup/res/* android/app/src/main/res/
 
-      - name: Install Flutter Dependencies
+      - name: Install Flutter Dependencies & Generate Custom Icon (if PNG provided)
         run: |
           flutter pub get
+          if [ -f "assets/icon/app_icon.png" ]; then
+            python3 -c "from PIL import Image; Image.open('assets/icon/app_icon.png').convert('RGBA').save('assets/icon/app_icon.png', 'PNG')" 2>/dev/null || convert assets/icon/app_icon.png PNG32:assets/icon/app_icon.png 2>/dev/null || true
+            dart run flutter_launcher_icons
+          fi
           find "$PUB_CACHE" -path "*/android/build.gradle" -exec sed -i "s/proguard-android\.txt/proguard-android-optimize.txt/g" {} +
           find "$PUB_CACHE" -path "*flutter_inappwebview_android*/android/build.gradle" -exec sed -i "s/minifyEnabled true/minifyEnabled false/g; s/compileSdk 34/compileSdk 36/g" {} +
 
-      - name: Build Release APK
-        run: flutter build apk --release
+      - name: Build Lightweight 64-bit Release APK
+        run: flutter build apk --release --target-platform android-arm64 --split-debug-info=build/debug-info
 
       - name: Upload Zaid-DM-APK Artifact
         uses: actions/upload-artifact@v4

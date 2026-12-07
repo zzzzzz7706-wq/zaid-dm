@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/theme/app_theme.dart';
 import '../../core/utils/formatters.dart';
 import '../../domain/models/download_status.dart';
 import '../../domain/models/download_task.dart';
@@ -11,172 +12,315 @@ class DownloadCard extends ConsumerWidget {
 
   const DownloadCard({super.key, required this.task});
 
+  String _extractFormatBadge(String fileName) {
+    final dot = fileName.lastIndexOf('.');
+    if (dot > 0 && dot < fileName.length - 1) {
+      final ext = fileName.substring(dot + 1).trim().toUpperCase();
+      if (ext.length <= 5) return ext;
+    }
+    return task.category.arabicLabel;
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     final pct = (task.progress * 100).clamp(0, 100).toStringAsFixed(1);
+    final remainingBytes = task.totalBytes > task.downloadedBytes
+        ? (task.totalBytes - task.downloadedBytes)
+        : 0;
+    final formatBadge = _extractFormatBadge(task.fileName);
 
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Container(
-                  width: 44,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    color: task.category.color.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(13),
-                  ),
-                  child: Icon(
-                    task.category.icon,
-                    color: task.category.color,
-                    size: 24,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        task.fileName,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.titleSmall?.copyWith(
-                          fontWeight: FontWeight.w700,
-                          height: 1.25,
-                        ),
+    return RepaintBoundary(
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(15, 14, 15, 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Container(
+                    width: 48,
+                    height: 48,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        colors: [
+                          task.category.color.withValues(alpha: 0.22),
+                          task.category.color.withValues(alpha: 0.09),
+                        ],
+                        begin: Alignment.topRight,
+                        end: Alignment.bottomLeft,
                       ),
-                      const SizedBox(height: 5),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 4,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          _buildStatusBadge(theme, task.status),
-                          if (task.supportsRange && task.chunksCount > 1)
-                            Text(
-                              '${task.chunksCount} أجزاء',
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                color: theme.colorScheme.onSurfaceVariant,
+                      borderRadius: BorderRadius.circular(15),
+                      border: Border.all(
+                        color: task.category.color.withValues(alpha: 0.25),
+                      ),
+                    ),
+                    child: Icon(
+                      task.category.icon,
+                      color: task.category.color,
+                      size: 25,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          task.fileName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleSmall?.copyWith(
+                            fontWeight: FontWeight.w800,
+                            fontSize: 14.5,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            _buildStatusBadge(theme, task.status),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: task.category.color
+                                    .withValues(alpha: 0.12),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                formatBadge,
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: task.category.color,
+                                ),
                               ),
                             ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-                _buildPrimaryActionButton(context, ref),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  tooltip: 'حذف',
-                  onPressed: () => _confirmDelete(context, ref),
-                  icon: Icon(
-                    Icons.delete_outline_rounded,
-                    size: 21,
-                    color: theme.colorScheme.error,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: LinearProgressIndicator(
-                value: task.status == DownloadStatus.merging
-                    ? null
-                    : task.progress,
-                minHeight: 7,
-                backgroundColor:
-                    theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.6),
-              ),
-            ),
-            if (task.chunks.length > 1 &&
-                task.status != DownloadStatus.completed) ...[
-              const SizedBox(height: 5),
-              Row(
-                children: task.chunks.map((chunk) {
-                  return Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 1),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(3),
-                        child: LinearProgressIndicator(
-                          value: chunk.progress,
-                          minHeight: 3.5,
-                          color: theme.colorScheme.secondary,
-                          backgroundColor: theme
-                              .colorScheme.surfaceContainerHighest
-                              .withValues(alpha: 0.45),
+                            if (task.status != DownloadStatus.completed)
+                              Text(
+                                task.supportsRange && task.chunksCount > 1
+                                    ? '${task.chunksCount} أجزاء'
+                                    : 'مباشر',
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                          ],
                         ),
-                      ),
+                      ],
                     ),
-                  );
-                }).toList(),
-              ),
-            ],
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                Text(
-                  task.totalBytes > 0
-                      ? '${Formatters.formatBytes(task.downloadedBytes)} / ${Formatters.formatBytes(task.totalBytes)}'
-                      : Formatters.formatBytes(task.downloadedBytes),
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    fontWeight: FontWeight.w600,
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-                const Spacer(),
-                if (task.status == DownloadStatus.downloading) ...[
-                  Icon(
-                    Icons.speed_rounded,
-                    size: 15,
-                    color: theme.colorScheme.primary,
                   ),
                   const SizedBox(width: 4),
+                  _buildPrimaryActionButton(context, ref),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: 'حذف',
+                    onPressed: () => _confirmDelete(context, ref),
+                    icon: Icon(
+                      Icons.delete_outline_rounded,
+                      size: 21,
+                      color: theme.colorScheme.error.withValues(alpha: 0.85),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              _buildGradientProgressBar(theme),
+              if (task.chunks.length > 1 &&
+                  task.status != DownloadStatus.completed) ...[
+                const SizedBox(height: 5),
+                Row(
+                  children: task.chunks.map((chunk) {
+                    return Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 1),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(3),
+                          child: LinearProgressIndicator(
+                            value: chunk.progress,
+                            minHeight: 3,
+                            color: theme.colorScheme.primary
+                                .withValues(alpha: 0.75),
+                            backgroundColor: theme
+                                .colorScheme.surfaceContainerHighest
+                                .withValues(alpha: 0.4),
+                          ),
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+              const SizedBox(height: 11),
+              Row(
+                children: [
+                  Expanded(
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          task.totalBytes > 0
+                              ? '${Formatters.formatBytes(task.downloadedBytes)} / ${Formatters.formatBytes(task.totalBytes)}'
+                              : Formatters.formatBytes(task.downloadedBytes),
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                            color: theme.colorScheme.onSurface,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                        if (task.status != DownloadStatus.completed &&
+                            remainingBytes > 0)
+                          Text(
+                            '• المتبقي ${Formatters.formatBytes(remainingBytes)}',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (task.status == DownloadStatus.downloading) ...[
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color:
+                            theme.colorScheme.primary.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.bolt_rounded,
+                            size: 14,
+                            color: theme.colorScheme.primary,
+                          ),
+                          const SizedBox(width: 2),
+                          Text(
+                            Formatters.formatSpeed(task.speedBytesPerSec),
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              fontWeight: FontWeight.w800,
+                              color: theme.colorScheme.primary,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    if (task.etaSeconds != null) ...[
+                      Text(
+                        Formatters.formatEta(task.etaSeconds),
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                  ],
                   Text(
-                    Formatters.formatSpeed(task.speedBytesPerSec),
+                    '$pct%',
                     style: theme.textTheme.labelMedium?.copyWith(
                       fontWeight: FontWeight.w800,
-                      color: theme.colorScheme.primary,
+                      color: task.status == DownloadStatus.completed
+                          ? Colors.green.shade600
+                          : theme.colorScheme.primary,
+                      fontFeatures: const [FontFeature.tabularFigures()],
                     ),
                   ),
-                  const SizedBox(width: 10),
-                  Text(
-                    'متبقي: ${Formatters.formatEta(task.etaSeconds)}',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
                 ],
-                Text(
-                  '$pct%',
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    fontWeight: FontWeight.w800,
+              ),
+              if (task.errorMessage != null &&
+                  task.errorMessage!.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color:
+                        theme.colorScheme.errorContainer.withValues(alpha: 0.45),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    task.errorMessage!,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: theme.colorScheme.error,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ],
-            ),
-            if (task.errorMessage != null && task.errorMessage!.isNotEmpty) ...[
-              const SizedBox(height: 6),
-              Text(
-                task.errorMessage!,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: theme.colorScheme.error,
-                ),
-              ),
             ],
-          ],
+          ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildGradientProgressBar(ThemeData theme) {
+    if (task.status == DownloadStatus.merging) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(10),
+        child: const LinearProgressIndicator(minHeight: 8),
+      );
+    }
+
+    final clamped = task.progress.clamp(0.0, 1.0);
+    final isDone = task.status == DownloadStatus.completed;
+
+    return Container(
+      height: 8,
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color:
+            theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final targetWidth = constraints.maxWidth * clamped;
+          return Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 280),
+              curve: Curves.easeOutCubic,
+              width: targetWidth,
+              height: 8,
+              decoration: BoxDecoration(
+                gradient: isDone
+                    ? AppTheme.completedGradient
+                    : AppTheme.progressGradient,
+                borderRadius: BorderRadius.circular(10),
+              ),
+            ),
+          );
+        },
       ),
     );
   }
@@ -214,13 +358,13 @@ class DownloadCard extends ConsumerWidget {
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
       decoration: BoxDecoration(
         color: bg,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(7),
       ),
       child: Text(
         status.arabicLabel,
         style: TextStyle(
-          fontSize: 11,
-          fontWeight: FontWeight.w700,
+          fontSize: 10.8,
+          fontWeight: FontWeight.w800,
           color: fg,
         ),
       ),
@@ -265,11 +409,11 @@ class DownloadCard extends ConsumerWidget {
           ),
         );
       case DownloadStatus.completed:
-        return const Padding(
-          padding: EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
           child: Icon(
             Icons.check_circle_rounded,
-            color: Colors.green,
+            color: Colors.green.shade600,
             size: 24,
           ),
         );

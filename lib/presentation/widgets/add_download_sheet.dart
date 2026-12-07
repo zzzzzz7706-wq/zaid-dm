@@ -87,7 +87,7 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
     }
 
     _debounceTimer = Timer(
-      const Duration(milliseconds: 550),
+      const Duration(milliseconds: 500),
       () => _triggerProbe(url),
     );
   }
@@ -141,12 +141,13 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
     final rawUrl = _urlCtrl.text.trim();
     if (!rawUrl.startsWith('http://') && !rawUrl.startsWith('https://')) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('يرجى إدخال رابط صالح يبدأ بـ http أو https')),
+        const SnackBar(
+          content: Text('يرجى إدخال رابط صالح يبدأ بـ http أو https'),
+        ),
       );
       return;
     }
 
-    // Route social media links directly to Quality Picker Sheet
     if (SocialPlatform.isSupportedSocialUrl(rawUrl)) {
       Navigator.of(context).pop();
       await QualityPickerSheet.show(context, rawUrl);
@@ -160,14 +161,21 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
               Uri.tryParse(rawUrl)?.pathSegments.lastOrNull ?? 'download.bin',
             ));
 
+    final detectedCategory = FileCategory.detect(
+      fileName: fileName,
+      mimeType: _probeResult?.mimeType,
+    );
+    final supportsRange = _probeResult?.supportsRange ??
+        (detectedCategory != FileCategory.audio);
+
     await ref.read(downloadsProvider.notifier).startNewDownload(
           url: _probeResult?.resolvedUrl ?? rawUrl,
           fileName: fileName,
           saveDirectory: _saveDir,
           totalBytes: _probeResult?.totalBytes ?? 0,
-          supportsRange: _probeResult?.supportsRange ?? true,
-          chunksCount: _chunks,
-          category: FileCategory.detect(fileName: fileName),
+          supportsRange: supportsRange,
+          chunksCount: supportsRange ? _chunks : 1,
+          category: detectedCategory,
         );
 
     if (!mounted) return;
@@ -183,8 +191,8 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
 
     return Padding(
       padding: EdgeInsets.only(
-        left: 18,
-        right: 18,
+        left: 20,
+        right: 20,
         bottom: MediaQuery.of(context).viewInsets.bottom + 20,
       ),
       child: SingleChildScrollView(
@@ -192,48 +200,93 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text(
-              'إضافة تحميل جديد',
-              style: theme.textTheme.titleLarge?.copyWith(
-                fontWeight: FontWeight.w800,
-              ),
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(9),
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(13),
+                  ),
+                  child: Icon(
+                    Icons.add_link_rounded,
+                    color: theme.colorScheme.primary,
+                    size: 22,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'إضافة تحميل جديد',
+                        style: theme.textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 19,
+                        ),
+                      ),
+                      Text(
+                        'رابط ملف مباشر أو فيديو من يوتيوب وتيك توك وفيسبوك وإنستغرام',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(height: 14),
+            const SizedBox(height: 16),
             TextField(
               controller: _urlCtrl,
               textDirection: TextDirection.ltr,
               keyboardType: TextInputType.url,
               onChanged: _onUrlChanged,
               decoration: InputDecoration(
-                labelText: 'رابط التحميل المباشر أو رابط فيديو',
-                hintText: 'https://example.com/file.zip',
+                labelText: 'رابط التحميل',
+                hintText: 'https://example.com/archive.zip',
                 prefixIcon: const Icon(Icons.link_rounded),
-                suffixIcon: TextButton.icon(
-                  onPressed: _pasteFromClipboard,
-                  icon: const Icon(Icons.content_paste_rounded, size: 18),
-                  label: const Text('لصق'),
+                suffixIcon: Padding(
+                  padding: const EdgeInsetsDirectional.only(end: 6),
+                  child: TextButton.icon(
+                    onPressed: _pasteFromClipboard,
+                    icon: const Icon(Icons.content_paste_rounded, size: 17),
+                    label: const Text(
+                      'لصق',
+                      style: TextStyle(fontWeight: FontWeight.w800),
+                    ),
+                  ),
                 ),
               ),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 14),
             if (isSocial)
               Container(
-                padding: const EdgeInsets.all(14),
+                padding: const EdgeInsets.all(15),
                 decoration: BoxDecoration(
                   color: socialPlatform.color.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(14),
+                  borderRadius: BorderRadius.circular(16),
                   border: Border.all(
-                    color: socialPlatform.color.withValues(alpha: 0.4),
+                    color: socialPlatform.color.withValues(alpha: 0.38),
                   ),
                 ),
                 child: Row(
                   children: [
-                    Icon(socialPlatform.icon, color: socialPlatform.color),
-                    const SizedBox(width: 10),
+                    CircleAvatar(
+                      backgroundColor:
+                          socialPlatform.color.withValues(alpha: 0.18),
+                      foregroundColor: socialPlatform.color,
+                      child: Icon(socialPlatform.icon),
+                    ),
+                    const SizedBox(width: 12),
                     Expanded(
                       child: Text(
-                        'تم اكتشاف رابط ${socialPlatform.arabicName}! اضغط لاختيار الجودة أو الصيغة الصوتية.',
-                        style: const TextStyle(fontWeight: FontWeight.w600),
+                        'تم التعرف على رابط ${socialPlatform.arabicName} — اضغط بالأسفل لاستعراض جودات الفيديو والصوت المتاحة.',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                          height: 1.35,
+                        ),
                       ),
                     ),
                   ],
@@ -241,34 +294,50 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
               )
             else ...[
               if (_isProbing)
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 8),
-                  child: Row(
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.surfaceContainerHighest
+                        .withValues(alpha: 0.38),
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: const Row(
                     children: [
                       SizedBox(
                         width: 18,
                         height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
+                        child: CircularProgressIndicator(strokeWidth: 2.2),
                       ),
-                      SizedBox(width: 10),
-                      Text('جاري فحص الرابط واكتشاف معلومات الملف...'),
+                      SizedBox(width: 12),
+                      Text(
+                        'جاري اكتشاف اسم الملف وحجمه تلقائياً...',
+                        style: TextStyle(fontWeight: FontWeight.w600),
+                      ),
                     ],
                   ),
                 )
               else if (_probeResult != null)
                 Container(
-                  padding: const EdgeInsets.all(12),
+                  padding: const EdgeInsets.all(13),
                   decoration: BoxDecoration(
                     color: theme.colorScheme.surfaceContainerHighest
-                        .withValues(alpha: 0.45),
-                    borderRadius: BorderRadius.circular(14),
+                        .withValues(alpha: 0.4),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color:
+                          theme.colorScheme.outlineVariant.withValues(alpha: 0.35),
+                    ),
                   ),
                   child: Row(
                     children: [
-                      CircleAvatar(
-                        backgroundColor: _category.color.withValues(alpha: 0.15),
-                        foregroundColor: _category.color,
-                        child: Icon(_category.icon),
+                      Container(
+                        width: 44,
+                        height: 44,
+                        decoration: BoxDecoration(
+                          color: _category.color.withValues(alpha: 0.15),
+                          borderRadius: BorderRadius.circular(13),
+                        ),
+                        child: Icon(_category.icon, color: _category.color),
                       ),
                       const SizedBox(width: 12),
                       Expanded(
@@ -276,20 +345,22 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              'التصنيف: ${_category.arabicLabel} • الحجم: ${_probeResult!.totalBytes > 0 ? Formatters.formatBytes(_probeResult!.totalBytes) : "غير معروف"}',
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                fontWeight: FontWeight.w700,
+                              '${_category.arabicLabel} • '
+                              '${_probeResult!.totalBytes > 0 ? Formatters.formatBytes(_probeResult!.totalBytes) : "حجم تلقائي"}',
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                fontWeight: FontWeight.w800,
                               ),
                             ),
-                            const SizedBox(height: 2),
+                            const SizedBox(height: 3),
                             Text(
                               _probeResult!.supportsRange
-                                  ? 'يدعم التقسيم السريع (HTTP Range ✓)'
-                                  : 'اتصال متسلسل مفرد',
+                                  ? 'يدعم التقسيم المتعدد السريع (HTTP Range ✓)'
+                                  : 'تحميل مباشر مستقر (Single-thread)',
                               style: theme.textTheme.labelSmall?.copyWith(
                                 color: _probeResult!.supportsRange
                                     ? theme.colorScheme.primary
-                                    : theme.colorScheme.outline,
+                                    : theme.colorScheme.onSurfaceVariant,
+                                fontWeight: FontWeight.w700,
                               ),
                             ),
                           ],
@@ -307,67 +378,93 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
                   });
                 },
                 decoration: const InputDecoration(
-                  labelText: 'اسم الملف',
+                  labelText: 'اسم الملف المحفوظ',
                   prefixIcon: Icon(Icons.insert_drive_file_outlined),
                 ),
               ),
               const SizedBox(height: 14),
-              Row(
-                children: [
-                  Icon(
-                    Icons.bolt_rounded,
-                    color: theme.colorScheme.primary,
-                    size: 20,
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    'تقسيم الملف: $_chunks أجزاء متزامنة',
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
+              Container(
+                padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.surfaceContainerHighest
+                      .withValues(alpha: 0.32),
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Column(
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.bolt_rounded,
+                          color: theme.colorScheme.primary,
+                          size: 20,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          'تقسيم التحميل: $_chunks أجزاء متوازية',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        Expanded(
+                          child: Slider(
+                            min: 4,
+                            max: 16,
+                            divisions: 12,
+                            label: '$_chunks أجزاء',
+                            value: _chunks.toDouble(),
+                            onChanged: (v) =>
+                                setState(() => _chunks = v.round()),
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
-                ],
-              ),
-              Slider(
-                min: 4,
-                max: 16,
-                divisions: 12,
-                label: '$_chunks أجزاء',
-                value: _chunks.toDouble(),
-                onChanged: (v) => setState(() => _chunks = v.round()),
-              ),
-              ListTile(
-                contentPadding: const EdgeInsets.symmetric(horizontal: 6),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                leading: Icon(
-                  Icons.folder_rounded,
-                  color: theme.colorScheme.primary,
-                ),
-                title: const Text(
-                  'مجلد الحفظ',
-                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
-                ),
-                subtitle: Text(
-                  _saveDir,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textDirection: TextDirection.ltr,
-                ),
-                trailing: OutlinedButton(
-                  onPressed: _pickSaveFolder,
-                  child: const Text('استعراض'),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: _pickSaveFolder,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.folder_rounded,
+                              color: theme.colorScheme.primary,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                _saveDir,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                textDirection: TextDirection.ltr,
+                                style: theme.textTheme.bodySmall,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              'استعراض',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: theme.colorScheme.primary,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ],
-            const SizedBox(height: 14),
+            const SizedBox(height: 16),
             FilledButton.icon(
               onPressed: _submitDownload,
               style: FilledButton.styleFrom(
-                padding: const EdgeInsets.symmetric(vertical: 14),
+                padding: const EdgeInsets.symmetric(vertical: 15),
                 shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
+                  borderRadius: BorderRadius.circular(16),
                 ),
               ),
               icon: Icon(
@@ -376,10 +473,10 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
                     : Icons.rocket_launch_rounded,
               ),
               label: Text(
-                isSocial ? 'عرض خيارات الجودة والتحميل' : 'بدء التحميل السريع',
+                isSocial ? 'اختيار الجودة والصيغة' : 'بدء التحميل السريع',
                 style: const TextStyle(
                   fontSize: 15.5,
-                  fontWeight: FontWeight.bold,
+                  fontWeight: FontWeight.w800,
                 ),
               ),
             ),

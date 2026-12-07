@@ -5,6 +5,9 @@ import '../domain/models/file_category.dart';
 import '../domain/models/url_probe_result.dart';
 
 class UrlProbeService {
+  static const String defaultUserAgent =
+      'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+
   final Dio _dio = Dio(
     BaseOptions(
       connectTimeout: const Duration(seconds: 12),
@@ -12,11 +15,27 @@ class UrlProbeService {
       followRedirects: true,
       maxRedirects: 6,
       headers: const {
-        'User-Agent':
-            'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+        'User-Agent': defaultUserAgent,
+        'Accept': '*/*',
+        'Connection': 'keep-alive',
       },
     ),
   );
+
+  Map<String, dynamic> _sanitizeHttpHeaders(Map<String, String>? raw) {
+    final map = <String, dynamic>{
+      'User-Agent': defaultUserAgent,
+      'Accept': '*/*',
+    };
+    if (raw != null) {
+      for (final entry in raw.entries) {
+        if (!entry.key.toLowerCase().startsWith('x-zaid-')) {
+          map[entry.key] = entry.value;
+        }
+      }
+    }
+    return map;
+  }
 
   Future<UrlProbeResult> probeUrl(
     String rawUrl, {
@@ -29,12 +48,11 @@ class UrlProbeService {
     bool supportsRange = false;
     String? mimeType;
     String? dispositionName;
+    bool gotMetadata = false;
 
-    final mergedHeaders = <String, dynamic>{
-      if (customHeaders != null) ...customHeaders,
-    };
+    final baseHeaders = _sanitizeHttpHeaders(customHeaders);
 
-    // Step 1: Probe with Range: bytes=0-0 (most reliable way to detect both size & Range support)
+    // Tier 1: Probe with Range: bytes=0-0
     try {
       final response = await _dio.get<ResponseBody>(
         trimmedUrl,
@@ -42,14 +60,13 @@ class UrlProbeService {
         options: Options(
           responseType: ResponseType.stream,
           headers: {
-            ...mergedHeaders,
+            ...baseHeaders,
             'Range': 'bytes=0-0',
           },
           validateStatus: (status) => status != null && status < 400,
         ),
       );
 
-      // Immediately close stream body so we don't download full payload during probe
       await response.data?.stream.listen((_) {}).cancel();
 
       resolvedUrl = response.realUri.toString();
@@ -73,19 +90,50 @@ class UrlProbeService {
         totalBytes =
             int.tryParse(headers.value('content-length') ?? '') ?? 0;
       }
-    } catch (_) {
-      // Step 2: Fallback to HEAD request if Range GET is rejected
+      gotMetadata = true;
+    } catch (_) {}
+
+    // Tier 2: Fallback to HEAD request (many audio CDNs reject Range with 403/416)
+    if (!gotMetadata) {
       try {
         final headResp = await _dio.head<void>(
           trimmedUrl,
           cancelToken: cancelToken,
           options: Options(
-            headers: mergedHeaders,
+            headers: baseHeaders,
             validateStatus: (status) => status != null && status < 400,
           ),
         );
         resolvedUrl = headResp.realUri.toString();
         final headers = headResp.headers;
+        mimeType = headers.value('content-type')?.split(';').first.trim();
+        dispositionName = _parseContentDisposition(
+          headers.value('content-disposition'),
+        );
+        supportsRange =
+            headers.value('accept-ranges')?.toLowerCase() == 'bytes';
+        totalBytes =
+            int.tryParse(headers.value('content-length') ?? '') ?? 0;
+        gotMetadata = true;
+      } catch (_) {}
+    }
+
+    // Tier 3: Plain GET stream header peek without Range (for servers blocking both HEAD and Range)
+    if (!gotMetadata) {
+      try {
+        final getResp = await _dio.get<ResponseBody>(
+          trimmedUrl,
+          cancelToken: cancelToken,
+          options: Options(
+            responseType: ResponseType.stream,
+            headers: baseHeaders,
+            validateStatus: (status) => status != null && status < 400,
+          ),
+        );
+        await getResp.data?.stream.listen((_) {}).cancel();
+
+        resolvedUrl = getResp.realUri.toString();
+        final headers = getResp.headers;
         mimeType = headers.value('content-type')?.split(';').first.trim();
         dispositionName = _parseContentDisposition(
           headers.value('content-disposition'),
@@ -120,7 +168,6 @@ class UrlProbeService {
   String? _parseContentDisposition(String? header) {
     if (header == null || header.isEmpty) return null;
 
-    // RFC 5987 filename*=UTF-8''...
     final utf8Match = RegExp(
       r"filename\*=UTF-8''([^;\s]+)",
       caseSensitive: false,
@@ -175,9 +222,12 @@ class UrlProbeService {
       'video/x-matroska': 'mkv',
       'application/vnd.apple.mpegurl': 'm3u8',
       'audio/mpeg': 'mp3',
+      'audio/mp3': 'mp3',
       'audio/mp4': 'm4a',
+      'audio/x-m4a': 'm4a',
       'audio/aac': 'aac',
       'audio/ogg': 'ogg',
+      'audio/webm': 'webm',
       'application/vnd.android.package-archive': 'apk',
       'application/pdf': 'pdf',
       'application/zip': 'zip',
