@@ -26,7 +26,7 @@ dependencies:
   flutter_foreground_task: ^11.0.3
 
   # File System & Save Folder Picker
-  file_picker: ^10.3.11
+  file_picker: ^13.5.0
 
   # Reactive State Management
   flutter_riverpod: ^2.6.1

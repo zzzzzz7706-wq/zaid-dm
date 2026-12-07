@@ -115,7 +115,7 @@ class SettingsScreen extends ConsumerWidget {
                   ),
                   trailing: const Icon(Icons.chevron_right_rounded),
                   onTap: () async {
-                    final dir = await FilePicker.platform.getDirectoryPath(
+                    final dir = await FilePicker.getDirectoryPath(
                       dialogTitle: 'اختر مجلد الحفظ الافتراضي',
                     );
                     if (dir != null && dir.isNotEmpty) {

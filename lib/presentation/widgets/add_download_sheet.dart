@@ -129,7 +129,7 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
   }
 
   Future<void> _pickSaveFolder() async {
-    final dir = await FilePicker.platform.getDirectoryPath(
+    final dir = await FilePicker.getDirectoryPath(
       dialogTitle: 'اختر مجلد الحفظ',
     );
     if (dir != null && dir.isNotEmpty && mounted) {

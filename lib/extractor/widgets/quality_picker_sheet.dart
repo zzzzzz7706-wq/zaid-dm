@@ -68,7 +68,7 @@ class _QualityPickerSheetState extends ConsumerState<QualityPickerSheet> {
   }
 
   Future<void> _pickFolder() async {
-    final chosen = await FilePicker.platform.getDirectoryPath(
+    final chosen = await FilePicker.getDirectoryPath(
       dialogTitle: 'اختر مجلد الحفظ',
     );
     if (chosen != null && chosen.isNotEmpty && mounted) {

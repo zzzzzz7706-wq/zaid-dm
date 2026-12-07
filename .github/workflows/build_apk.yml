@@ -36,8 +36,8 @@ jobs:
           cp android/gradle/wrapper/gradle-wrapper.properties /tmp/zaid_android_backup/gradle-wrapper.properties
           cp android/app/build.gradle /tmp/zaid_android_backup/app_build.gradle
           cp android/app/src/main/AndroidManifest.xml /tmp/zaid_android_backup/AndroidManifest.xml
-          flutter create --platforms=android --org com.zaiddm --project-name zaid_dm .
-          rm -f android/settings.gradle.kts android/build.gradle.kts android/app/build.gradle.kts
+          flutter create --no-pub --platforms=android --org com.zaiddm --project-name zaid_dm .
+          rm -rf android/settings.gradle.kts android/build.gradle.kts android/app/build.gradle.kts android/app/src/main/kotlin/com/zaiddm/zaid_dm test/widget_test.dart
           cp /tmp/zaid_android_backup/settings.gradle android/settings.gradle
           cp /tmp/zaid_android_backup/build.gradle android/build.gradle
           cp /tmp/zaid_android_backup/gradle.properties android/gradle.properties
