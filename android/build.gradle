@@ -1,9 +1,22 @@
 allprojects {
     repositories {
+        maven { url = uri("https://storage.googleapis.com/download.flutter.io") }
         google()
         maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
-        mavenCentral()
     }
+
+    // Rewrite any plugin-declared mavenCentral() to Google's Maven Central mirror
+    // to eliminate HTTP 429 Too Many Requests failures on shared CI runners.
+    def rewriteMavenCentral = { ArtifactRepository repo ->
+        if (repo instanceof MavenArtifactRepository) {
+            def urlStr = repo.url?.toString() ?: ""
+            if (urlStr.contains("repo.maven.apache.org") || urlStr.contains("repo1.maven.org")) {
+                repo.url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
+            }
+        }
+    }
+    repositories.all rewriteMavenCentral
+    buildscript.repositories.all rewriteMavenCentral
 }
 
 def newBuildDir = rootProject.layout.buildDirectory.dir("../../build").get()
