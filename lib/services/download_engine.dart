@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:dio/dio.dart';
+import 'package:dio/io.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
@@ -19,12 +21,57 @@ import '../extractor/youtube_extractor_service.dart';
 import 'foreground_notification_service.dart';
 import 'url_probe_service.dart';
 
+/// Mutable per-chunk runtime state used inside the hot network loop (zero GC allocation per packet).
+class _RuntimeChunk {
+  final String id;
+  final String downloadId;
+  final int index;
+  final int startByte;
+  int endByte;
+  int downloadedBytes;
+  bool isCompleted;
+  bool isAssigned;
+
+  _RuntimeChunk({
+    required this.id,
+    required this.downloadId,
+    required this.index,
+    required this.startByte,
+    required this.endByte,
+    this.downloadedBytes = 0,
+    this.isCompleted = false,
+    this.isAssigned = false,
+  });
+
+  int get totalBytes =>
+      endByte >= startByte ? (endByte - startByte + 1) : 0;
+
+  int get remainingBytes => math.max(0, totalBytes - downloadedBytes);
+
+  DownloadChunk toImmutable() {
+    return DownloadChunk(
+      id: id,
+      downloadId: downloadId,
+      index: index,
+      startByte: startByte,
+      endByte: endByte,
+      downloadedBytes: downloadedBytes.clamp(0, totalBytes),
+      isCompleted: isCompleted,
+    );
+  }
+}
+
 class _ActiveRunContext {
   final List<CancelToken> cancelTokens = [];
   final List<Future<void> Function()> abortCallbacks = [];
+  final List<_RuntimeChunk> runtimeChunks = [];
+  int nextDynamicChunkIndex = 0;
   bool isPaused = false;
   bool isCancelled = false;
+  bool fallbackToSingle = false;
   int bytesSinceLastTick = 0;
+  int singleStreamDownloaded = 0;
+  int singleStreamTotal = 0;
   DateTime lastTickTime = DateTime.now();
   DateTime lastDbSyncTime = DateTime.now();
 
@@ -44,26 +91,17 @@ class _ActiveRunContext {
 
 class DownloadEngine {
   static const String _defaultUserAgent =
-      'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+  static const int _writeBufferThreshold = 256 * 1024; // 256 KB buffered disk flush
+  static const int _minStealRemainingBytes = 1024 * 1024; // 1 MB threshold for dynamic work-stealing
+  static const int _mergeBufferSize = 512 * 1024; // 512 KB merge block size
 
   final DatabaseHelper _db;
   final UrlProbeService _probeService;
   final ForegroundNotificationService _notificationService;
   final void Function(List<DownloadTask> tasks) onTasksUpdated;
 
-  final Dio _dio = Dio(
-    BaseOptions(
-      connectTimeout: const Duration(seconds: 25),
-      receiveTimeout: const Duration(seconds: 45),
-      followRedirects: true,
-      maxRedirects: 8,
-      headers: const {
-        'User-Agent': _defaultUserAgent,
-        'Accept': '*/*',
-        'Connection': 'keep-alive',
-      },
-    ),
-  );
+  late final Dio _dio;
 
   final Map<String, DownloadTask> _tasksMap = {};
   final List<String> _taskOrder = [];
@@ -83,7 +121,32 @@ class DownloadEngine {
     required this.onTasksUpdated,
   })  : _db = db,
         _probeService = probeService,
-        _notificationService = notificationService;
+        _notificationService = notificationService {
+    _dio = Dio(
+      BaseOptions(
+        connectTimeout: const Duration(seconds: 20),
+        receiveTimeout: const Duration(seconds: 45),
+        followRedirects: true,
+        maxRedirects: 10,
+        headers: const {
+          'User-Agent': _defaultUserAgent,
+          'Accept': '*/*',
+          'Accept-Encoding': 'identity',
+          'Connection': 'keep-alive',
+        },
+      ),
+    );
+
+    // High-concurrency native HttpClient socket pool for REAL parallel speed acceleration
+    (_dio.httpClientAdapter as IOHttpClientAdapter).createHttpClient = () {
+      final client = HttpClient()
+        ..maxConnectionsPerHost = 32
+        ..autoUncompress = false
+        ..connectionTimeout = const Duration(seconds: 20)
+        ..idleTimeout = const Duration(seconds: 15);
+      return client;
+    };
+  }
 
   Future<void> initialize(AppSettings initialSettings) async {
     _settings = initialSettings;
@@ -111,7 +174,7 @@ class DownloadEngine {
         Connectivity().onConnectivityChanged.listen(_onConnectivityChanged);
 
     _uiTickTimer = Timer.periodic(
-      const Duration(milliseconds: 450),
+      const Duration(milliseconds: 400),
       (_) => _onPeriodicTick(),
     );
 
@@ -133,11 +196,11 @@ class DownloadEngine {
   List<DownloadTask> get currentTasks =>
       _taskOrder.map((id) => _tasksMap[id]!).toList(growable: false);
 
-  /// Builds clean HTTP headers with User-Agent & Accept while stripping internal X-Zaid-* metadata.
   Map<String, String> _buildHttpHeaders(Map<String, String> rawHeaders) {
     final headers = <String, String>{
       'User-Agent': _defaultUserAgent,
       'Accept': '*/*',
+      'Accept-Encoding': 'identity',
       'Connection': 'keep-alive',
     };
     for (final entry in rawHeaders.entries) {
@@ -169,12 +232,7 @@ class DownloadEngine {
     final detectedCategory =
         category ?? FileCategory.detect(fileName: uniqueFileName);
 
-    final effectiveSupportsRange =
-        supportsRange && detectedCategory != FileCategory.audio
-            ? true
-            : supportsRange;
-
-    final selectedChunks = !effectiveSupportsRange
+    final selectedChunks = !supportsRange
         ? 1
         : (chunksCount ?? _settings.defaultChunks).clamp(1, 16);
 
@@ -190,7 +248,7 @@ class DownloadEngine {
       totalBytes: totalBytes,
       downloadedBytes: 0,
       chunksCount: selectedChunks,
-      supportsRange: effectiveSupportsRange,
+      supportsRange: supportsRange,
       category: detectedCategory,
       status: initialStatus,
       headers: headers,
@@ -217,15 +275,18 @@ class DownloadEngine {
     final run = _activeRuns[id];
     if (run != null) {
       run.isPaused = true;
+      _syncRuntimeChunksToTask(id, run);
       run.cancelAll('paused');
     }
 
-    final updated = task.copyWith(
+    final latest = _tasksMap[id] ?? task;
+    final updated = latest.copyWith(
       status: DownloadStatus.paused,
       speedBytesPerSec: 0,
       clearEta: true,
     );
     _tasksMap[id] = updated;
+    await _db.replaceChunks(id, updated.chunks);
     await _db.updateTaskProgress(updated);
     _emitTasks();
     await _syncForegroundNotification();
@@ -351,7 +412,21 @@ class DownloadEngine {
         await saveDir.create(recursive: true);
       }
 
-      // 1. HLS (.m3u8) stream handler
+      // 0. Resolve indirect hosting pages (e.g. MediaFire landing URL -> direct CDN URL + cookies)
+      final landing = await _probeService.resolveLandingPage(
+        task.url,
+        customHeaders: task.headers,
+      );
+      if (landing.url != task.url) {
+        task = task.copyWith(
+          url: landing.url,
+          headers: landing.extraHeaders,
+        );
+        _tasksMap[id] = task;
+        await _db.upsertTask(task);
+      }
+
+      // 1. HLS (.m3u8) concurrent segment downloader
       if (_isHlsUrl(task.url, task.fileName)) {
         await _downloadHlsStream(id, runCtx);
         return;
@@ -359,7 +434,7 @@ class DownloadEngine {
 
       final ytVideoId = task.headers[YoutubeExtractorService.metaYtVideoIdKey];
 
-      // 2. YouTube Audio streams: stream directly via YoutubeExplode first to avoid 403 Range blocks
+      // 2. YouTube Audio: stream directly via YoutubeExplode resilient multi-client stream first
       if (task.category == FileCategory.audio && ytVideoId != null) {
         try {
           await _downloadViaYoutubeExplodeStream(id, runCtx);
@@ -385,6 +460,7 @@ class DownloadEngine {
         task = _tasksMap[id]!;
         final confirmedRange = probe.supportsRange && task.chunksCount > 1;
         task = task.copyWith(
+          url: probe.resolvedUrl.isNotEmpty ? probe.resolvedUrl : task.url,
           totalBytes: probe.totalBytes,
           supportsRange: confirmedRange,
           chunksCount: confirmedRange ? task.chunksCount : 1,
@@ -404,12 +480,12 @@ class DownloadEngine {
         try {
           await _downloadMultiThreaded(id, runCtx);
           return;
-        } catch (multiErr) {
+        } catch (_) {
           if (runCtx.isPaused || runCtx.isCancelled || !_hasNetwork) {
             rethrow;
           }
-          // Automatic fallback: multi-part Range rejected (403/416/etc.) -> Single-thread direct download
-          await _switchToSingleThreadFallback(id);
+          // Seamless fallback: Range blocked (403/416/etc.) -> Single-thread -> YoutubeExplode stream
+          await _switchToSingleThreadFallback(id, runCtx);
           try {
             await _downloadSingleStream(id, runCtx);
             return;
@@ -445,7 +521,12 @@ class DownloadEngine {
     }
   }
 
-  Future<void> _switchToSingleThreadFallback(String id) async {
+  Future<void> _switchToSingleThreadFallback(
+    String id,
+    _ActiveRunContext runCtx,
+  ) async {
+    runCtx.runtimeChunks.clear();
+    runCtx.fallbackToSingle = false;
     final current = _tasksMap[id];
     if (current == null) return;
     await _cleanupPartFiles(id);
@@ -461,7 +542,7 @@ class DownloadEngine {
     _emitTasks();
   }
 
-  /// Direct extractor stream fallback using YoutubeExplode (eliminates HTTP 403 on YouTube audio & video).
+  /// Resilient direct YoutubeExplode stream fallback (handles androidSdkless/tv/ios/androidVr/androidMusic).
   Future<void> _downloadViaYoutubeExplodeStream(
     String id,
     _ActiveRunContext runCtx,
@@ -469,13 +550,19 @@ class DownloadEngine {
     var task = _tasksMap[id]!;
     final videoId = task.headers[YoutubeExtractorService.metaYtVideoIdKey];
     if (videoId == null || videoId.isEmpty) {
-      throw Exception('معرّف البث غير متوفر');
+      throw Exception('معرّف فيديو يوتيوب غير متوفر');
     }
     final desiredTag = int.tryParse(
       task.headers[YoutubeExtractorService.metaYtStreamTagKey] ?? '',
     );
+    final desiredHeight = int.tryParse(
+      task.headers[YoutubeExtractorService.metaYtHeightKey] ?? '',
+    );
+    final wantsAudio =
+        task.headers[YoutubeExtractorService.metaYtIsAudioKey] == '1' ||
+            task.category == FileCategory.audio;
 
-    // Ensure UI shows single-stream clean state
+    runCtx.runtimeChunks.clear();
     if (task.chunksCount > 1 || task.chunks.isNotEmpty) {
       task = task.copyWith(
         supportsRange: false,
@@ -489,7 +576,7 @@ class DownloadEngine {
     }
 
     final yt = YoutubeExplode();
-    IOSink? sink;
+    RandomAccessFile? raf;
     StreamSubscription<List<int>>? streamSub;
 
     runCtx.abortCallbacks.add(() async {
@@ -498,19 +585,8 @@ class DownloadEngine {
     });
 
     try {
-      StreamManifest manifest;
-      try {
-        manifest = await yt.videos.streams.getManifest(
-          videoId,
-          ytClients: [
-            YoutubeApiClient.androidVr,
-            YoutubeApiClient.safari,
-          ],
-        );
-      } catch (_) {
-        manifest = await yt.videos.streams.getManifest(videoId);
-      }
-
+      final manifest =
+          await YoutubeExtractorService.fetchResilientManifest(yt, videoId);
       if (runCtx.isPaused || runCtx.isCancelled) return;
 
       StreamInfo? chosen;
@@ -520,6 +596,7 @@ class DownloadEngine {
         ...manifest.videoOnly,
       ];
 
+      // 1. Exact stream tag match
       if (desiredTag != null) {
         for (final s in allStreams) {
           if (s.tag == desiredTag) {
@@ -529,9 +606,9 @@ class DownloadEngine {
         }
       }
 
+      // 2. Fallback match by audio/video type + target height
       if (chosen == null) {
-        if (task.category == FileCategory.audio &&
-            manifest.audioOnly.isNotEmpty) {
+        if (wantsAudio && manifest.audioOnly.isNotEmpty) {
           final sortedAudio = manifest.audioOnly.toList()
             ..sort(
               (a, b) =>
@@ -541,33 +618,53 @@ class DownloadEngine {
             (a) => a.container.name.toLowerCase() == 'mp4',
           );
           chosen = mp4Audio.isNotEmpty ? mp4Audio.first : sortedAudio.first;
-        } else if (manifest.muxed.isNotEmpty) {
-          final sortedMuxed = manifest.muxed.toList()
-            ..sort(
-              (a, b) => b.videoResolution.height.compareTo(
-                a.videoResolution.height,
-              ),
-            );
-          chosen = sortedMuxed.first;
+        } else {
+          if (desiredHeight != null && desiredHeight > 0) {
+            for (final s in manifest.muxed) {
+              if (s.videoResolution.height == desiredHeight) {
+                chosen = s;
+                break;
+              }
+            }
+            if (chosen == null) {
+              for (final s in manifest.videoOnly) {
+                if (s.videoResolution.height == desiredHeight) {
+                  chosen = s;
+                  break;
+                }
+              }
+            }
+          }
+          if (chosen == null && manifest.muxed.isNotEmpty) {
+            final sortedMuxed = manifest.muxed.toList()
+              ..sort(
+                (a, b) => b.videoResolution.height.compareTo(
+                  a.videoResolution.height,
+                ),
+              );
+            chosen = sortedMuxed.first;
+          }
+          if (chosen == null && manifest.videoOnly.isNotEmpty) {
+            chosen = manifest.videoOnly.first;
+          }
         }
       }
 
       if (chosen == null) {
-        throw Exception('تعذر العثور على مسار البث الصوتي المطلوب');
+        throw Exception('لم يتوفر بث قابل للتنزيل لهذا المقطع');
       }
 
       final expectedSize = chosen.size.totalBytes;
-      if (expectedSize > 0) {
-        task = _tasksMap[id]!.copyWith(totalBytes: expectedSize);
-        _tasksMap[id] = task;
-      }
+      runCtx.singleStreamTotal = expectedSize > 0 ? expectedSize : task.totalBytes;
+      runCtx.singleStreamDownloaded = 0;
 
       final partFile = File(_partFilePath(id, 0));
       if (await partFile.exists()) {
         await partFile.delete();
       }
 
-      sink = partFile.openWrite(mode: FileMode.writeOnly);
+      raf = await partFile.open(mode: FileMode.writeOnly);
+      final buffer = BytesBuilder(copy: false);
       final byteStream = yt.videos.streams.get(chosen);
       int received = 0;
 
@@ -579,16 +676,13 @@ class DownloadEngine {
             if (!completer.isCompleted) completer.complete();
             return;
           }
-          sink?.add(chunk);
+          buffer.add(chunk);
           received += chunk.length;
+          runCtx.singleStreamDownloaded = received;
           runCtx.bytesSinceLastTick += chunk.length;
 
-          final cur = _tasksMap[id];
-          if (cur != null) {
-            _tasksMap[id] = cur.copyWith(
-              totalBytes: expectedSize > 0 ? expectedSize : received,
-              downloadedBytes: received,
-            );
+          if (buffer.length >= _writeBufferThreshold) {
+            raf?.writeFromSync(buffer.takeBytes());
           }
         },
         onDone: () {
@@ -602,56 +696,84 @@ class DownloadEngine {
 
       await completer.future;
 
-      await sink.flush();
-      await sink.close();
-      sink = null;
+      if (buffer.isNotEmpty) {
+        raf.writeFromSync(buffer.takeBytes());
+      }
+      await raf.flush();
+      await raf.close();
+      raf = null;
 
       if (runCtx.isPaused || runCtx.isCancelled) return;
 
       await _moveSinglePartToFinal(id, partFile, received);
     } finally {
       await streamSub?.cancel();
-      if (sink != null) {
+      if (raf != null) {
         try {
-          await sink.close();
+          await raf.close();
         } catch (_) {}
       }
       yt.close();
     }
   }
 
+  /// REAL High-Speed Multi-threaded Downloader with 256 KB buffered I/O + Dynamic Work-Stealing.
   Future<void> _downloadMultiThreaded(
     String id,
     _ActiveRunContext runCtx,
   ) async {
     var task = _tasksMap[id]!;
-    List<DownloadChunk> chunks = List<DownloadChunk>.from(task.chunks);
+    runCtx.runtimeChunks.clear();
+    runCtx.fallbackToSingle = false;
 
-    if (chunks.isEmpty || chunks.length != task.chunksCount) {
-      chunks = _buildChunks(
+    if (task.chunks.isEmpty) {
+      final initial = _buildChunks(
         downloadId: id,
         totalBytes: task.totalBytes,
         count: task.chunksCount,
       );
-      task = task.copyWith(chunks: chunks);
-      _tasksMap[id] = task;
-      await _db.replaceChunks(id, chunks);
-    } else {
-      int sumDownloaded = 0;
-      for (int i = 0; i < chunks.length; i++) {
-        final partFile = File(_partFilePath(id, chunks[i].index));
-        final diskLen = await partFile.exists() ? await partFile.length() : 0;
-        final chunkTotal = chunks[i].totalBytes;
-        final clampedLen = diskLen.clamp(0, chunkTotal);
-        chunks[i] = chunks[i].copyWith(
-          downloadedBytes: clampedLen,
-          isCompleted: clampedLen >= chunkTotal,
+      for (final c in initial) {
+        runCtx.runtimeChunks.add(
+          _RuntimeChunk(
+            id: c.id,
+            downloadId: c.downloadId,
+            index: c.index,
+            startByte: c.startByte,
+            endByte: c.endByte,
+          ),
         );
-        sumDownloaded += clampedLen;
       }
+      runCtx.nextDynamicChunkIndex = initial.length;
+      task = task.copyWith(chunks: initial);
+      _tasksMap[id] = task;
+      await _db.replaceChunks(id, initial);
+    } else {
+      // Exact crash-safe resume from actual on-disk .part file sizes
+      int sumDownloaded = 0;
+      int maxIdx = -1;
+      for (final c in task.chunks) {
+        if (c.index > maxIdx) maxIdx = c.index;
+        final partFile = File(_partFilePath(id, c.index));
+        final diskLen = await partFile.exists() ? await partFile.length() : 0;
+        final chunkTotal = c.totalBytes;
+        final clampedLen = diskLen.clamp(0, chunkTotal);
+        sumDownloaded += clampedLen;
+        runCtx.runtimeChunks.add(
+          _RuntimeChunk(
+            id: c.id,
+            downloadId: c.downloadId,
+            index: c.index,
+            startByte: c.startByte,
+            endByte: c.endByte,
+            downloadedBytes: clampedLen,
+            isCompleted: clampedLen >= chunkTotal,
+          ),
+        );
+      }
+      runCtx.nextDynamicChunkIndex = maxIdx + 1;
       task = task.copyWith(
-        chunks: chunks,
         downloadedBytes: sumDownloaded,
+        chunks: runCtx.runtimeChunks.map((rc) => rc.toImmutable()).toList(),
       );
       _tasksMap[id] = task;
       await _db.updateTaskProgress(task);
@@ -659,68 +781,138 @@ class DownloadEngine {
 
     _emitTasks();
 
-    bool fallbackToSingle = false;
+    final workerCount = task.chunksCount.clamp(2, 16);
+    Object? fatalError;
 
-    final futures = <Future<void>>[];
-    for (int i = 0; i < chunks.length; i++) {
-      if (chunks[i].isCompleted) continue;
-      futures.add(
-        _downloadSingleChunk(
-          taskId: id,
-          chunkIndex: i,
-          runCtx: runCtx,
-          onRangeUnsupported: () {
-            if (!fallbackToSingle) {
-              fallbackToSingle = true;
-              runCtx.cancelAll('fallback_single');
-            }
-          },
-        ),
-      );
+    // Launch N independent parallel TCP workers with Dynamic Work-Stealing
+    Future<void> runWorkerLoop() async {
+      while (!runCtx.isPaused &&
+          !runCtx.isCancelled &&
+          !runCtx.fallbackToSingle &&
+          fatalError == null) {
+        final chunk = _claimOrStealNextChunk(id, runCtx);
+        if (chunk == null) break;
+
+        try {
+          await _downloadSingleRuntimeChunk(
+            taskId: id,
+            chunk: chunk,
+            runCtx: runCtx,
+          );
+        } catch (e) {
+          chunk.isAssigned = false;
+          if (!runCtx.isPaused &&
+              !runCtx.isCancelled &&
+              !runCtx.fallbackToSingle) {
+            fatalError ??= e;
+            runCtx.cancelAll('worker_error');
+          }
+          break;
+        }
+      }
     }
 
-    await Future.wait(futures);
+    await Future.wait(List.generate(workerCount, (_) => runWorkerLoop()));
 
-    if (fallbackToSingle && !runCtx.isPaused && !runCtx.isCancelled) {
-      await _switchToSingleThreadFallback(id);
+    if (runCtx.fallbackToSingle && !runCtx.isPaused && !runCtx.isCancelled) {
+      await _switchToSingleThreadFallback(id, runCtx);
       await _downloadSingleStream(id, runCtx);
       return;
     }
 
     if (runCtx.isPaused || runCtx.isCancelled) return;
+    if (fatalError != null) throw fatalError!;
 
-    final latestTask = _tasksMap[id];
-    if (latestTask == null) return;
+    _syncRuntimeChunksToTask(id, runCtx);
 
-    final allDone = latestTask.chunks.every((c) => c.isCompleted);
+    final allDone = runCtx.runtimeChunks.every((c) => c.isCompleted);
     if (!allDone) {
       throw Exception('لم تكتمل جميع الأجزاء المتوازية');
     }
 
-    await _mergePartFiles(id);
+    await _mergeRuntimeChunks(id, runCtx);
   }
 
-  Future<void> _downloadSingleChunk({
+  /// Claims an unassigned chunk, or steals half of the slowest active chunk (>1 MB left)
+  /// so all N connections stay saturated at 100% peak bandwidth until completion.
+  _RuntimeChunk? _claimOrStealNextChunk(
+    String taskId,
+    _ActiveRunContext runCtx,
+  ) {
+    // 1. Prefer any incomplete, unassigned chunk first
+    for (final c in runCtx.runtimeChunks) {
+      if (!c.isCompleted && !c.isAssigned) {
+        c.isAssigned = true;
+        return c;
+      }
+    }
+
+    // 2. Dynamic Work-Stealing: split the largest remaining active chunk in half!
+    if (runCtx.runtimeChunks.length >= 48) return null;
+
+    _RuntimeChunk? victim;
+    int maxRem = 0;
+    for (final c in runCtx.runtimeChunks) {
+      if (!c.isCompleted && c.isAssigned) {
+        final rem = c.remainingBytes;
+        if (rem >= _minStealRemainingBytes && rem > maxRem) {
+          maxRem = rem;
+          victim = c;
+        }
+      }
+    }
+
+    if (victim == null) return null;
+
+    final currentPos = victim.startByte + victim.downloadedBytes;
+    final splitMid = currentPos + (maxRem ~/ 2);
+    if (splitMid <= currentPos || splitMid >= victim.endByte) return null;
+
+    final stolenEnd = victim.endByte;
+    // Dynamically shrink the slow chunk's end boundary; its hot loop honors this immediately
+    victim.endByte = splitMid;
+
+    final newIdx = runCtx.nextDynamicChunkIndex++;
+    final stolenChunk = _RuntimeChunk(
+      id: '${taskId}_c$newIdx',
+      downloadId: taskId,
+      index: newIdx,
+      startByte: splitMid + 1,
+      endByte: stolenEnd,
+      downloadedBytes: 0,
+      isCompleted: false,
+      isAssigned: true,
+    );
+    runCtx.runtimeChunks.add(stolenChunk);
+    return stolenChunk;
+  }
+
+  Future<void> _downloadSingleRuntimeChunk({
     required String taskId,
-    required int chunkIndex,
+    required _RuntimeChunk chunk,
     required _ActiveRunContext runCtx,
-    required void Function() onRangeUnsupported,
   }) async {
     int attempt = 0;
     const maxAttempts = 3;
 
-    while (attempt < maxAttempts && !runCtx.isPaused && !runCtx.isCancelled) {
+    while (attempt < maxAttempts &&
+        !runCtx.isPaused &&
+        !runCtx.isCancelled &&
+        !runCtx.fallbackToSingle) {
       attempt++;
       final task = _tasksMap[taskId];
       if (task == null) return;
 
-      final chunk = task.chunks[chunkIndex];
       final partFile = File(_partFilePath(taskId, chunk.index));
       final existingLen =
           await partFile.exists() ? await partFile.length() : 0;
+      chunk.downloadedBytes = existingLen;
 
-      if (existingLen >= chunk.totalBytes) {
-        _updateChunkState(taskId, chunkIndex, chunk.totalBytes, true);
+      final initialTotal = chunk.totalBytes;
+      if (existingLen >= initialTotal) {
+        chunk.downloadedBytes = initialTotal;
+        chunk.isCompleted = true;
+        chunk.isAssigned = false;
         return;
       }
 
@@ -732,7 +924,9 @@ class DownloadEngine {
       final httpHeaders = _buildHttpHeaders(task.headers);
       httpHeaders['Range'] = 'bytes=$rangeStart-$rangeEnd';
 
-      IOSink? sink;
+      RandomAccessFile? raf;
+      final buffer = BytesBuilder(copy: false);
+
       try {
         final response = await _dio.get<ResponseBody>(
           task.url,
@@ -745,62 +939,101 @@ class DownloadEngine {
           ),
         );
 
-        if (response.statusCode == 200 && task.chunks.length > 1) {
+        // Server ignored Range header and sent full 200 body -> immediately fall back to Single-thread
+        if (response.statusCode == 200 && task.chunksCount > 1) {
           await response.data?.stream.listen((_) {}).cancel();
-          onRangeUnsupported();
+          if (!runCtx.fallbackToSingle) {
+            runCtx.fallbackToSingle = true;
+            runCtx.cancelAll('fallback_single');
+          }
           return;
         }
 
-        sink = partFile.openWrite(mode: FileMode.append);
+        raf = await partFile.open(mode: FileMode.append);
         int localDownloaded = existingLen;
-        final maxExpected = chunk.totalBytes;
 
         await for (final data in response.data!.stream) {
-          if (runCtx.isPaused || runCtx.isCancelled) break;
+          if (runCtx.isPaused ||
+              runCtx.isCancelled ||
+              runCtx.fallbackToSingle) {
+            break;
+          }
 
-          final remaining = maxExpected - localDownloaded;
+          // Re-read dynamic chunk.totalBytes in case a faster worker stole our tail!
+          final currentTarget = chunk.totalBytes;
+          final remaining = currentTarget - localDownloaded;
           if (remaining <= 0) break;
 
           final slice =
               data.length > remaining ? data.sublist(0, remaining) : data;
-          sink.add(slice);
+          buffer.add(slice);
           localDownloaded += slice.length;
+          chunk.downloadedBytes = localDownloaded;
           runCtx.bytesSinceLastTick += slice.length;
 
-          _updateChunkState(
-            taskId,
-            chunkIndex,
-            localDownloaded,
-            localDownloaded >= maxExpected,
-          );
+          if (buffer.length >= _writeBufferThreshold) {
+            raf.writeFromSync(buffer.takeBytes());
+          }
+
+          if (localDownloaded >= chunk.totalBytes) {
+            // Stop socket immediately once we reach our (possibly dynamically shrunk) boundary
+            cancelToken.cancel('chunk_done');
+            break;
+          }
         }
 
-        await sink.flush();
-        await sink.close();
-        sink = null;
+        if (buffer.isNotEmpty) {
+          raf.writeFromSync(buffer.takeBytes());
+        }
+        await raf.flush();
+        await raf.close();
+        raf = null;
 
-        if (runCtx.isPaused || runCtx.isCancelled) return;
+        if (runCtx.isPaused ||
+            runCtx.isCancelled ||
+            runCtx.fallbackToSingle) {
+          return;
+        }
 
-        if (localDownloaded >= maxExpected) {
-          _updateChunkState(taskId, chunkIndex, maxExpected, true);
+        if (localDownloaded >= chunk.totalBytes) {
+          chunk.downloadedBytes = chunk.totalBytes;
+          chunk.isCompleted = true;
+          chunk.isAssigned = false;
           return;
         }
       } catch (e) {
-        if (sink != null) {
+        if (raf != null) {
           try {
-            await sink.flush();
-            await sink.close();
+            if (buffer.isNotEmpty) {
+              raf.writeFromSync(buffer.takeBytes());
+            }
+            await raf.flush();
+            await raf.close();
           } catch (_) {}
-          sink = null;
+          raf = null;
         }
-        if (runCtx.isPaused || runCtx.isCancelled) return;
+
+        if (chunk.downloadedBytes >= chunk.totalBytes) {
+          chunk.downloadedBytes = chunk.totalBytes;
+          chunk.isCompleted = true;
+          chunk.isAssigned = false;
+          return;
+        }
+
+        if (runCtx.isPaused ||
+            runCtx.isCancelled ||
+            runCtx.fallbackToSingle) {
+          return;
+        }
         if (e is DioException && CancelToken.isCancel(e)) return;
 
-        // Immediately trigger Single-thread fallback if server returned 403 / 416 / 400 on Range request
         if (e is DioException) {
           final code = e.response?.statusCode;
           if (code == 403 || code == 416 || code == 400 || code == 501) {
-            onRangeUnsupported();
+            if (!runCtx.fallbackToSingle) {
+              runCtx.fallbackToSingle = true;
+              runCtx.cancelAll('fallback_single');
+            }
             return;
           }
         }
@@ -808,10 +1041,17 @@ class DownloadEngine {
         if (attempt >= maxAttempts || !_hasNetwork) {
           rethrow;
         }
-        await Future<void>.delayed(Duration(seconds: 1 << attempt));
+        await Future<void>.delayed(Duration(milliseconds: 800 * attempt));
       } finally {
         runCtx.cancelTokens.remove(cancelToken);
       }
+    }
+
+    if (!chunk.isCompleted &&
+        !runCtx.isPaused &&
+        !runCtx.isCancelled &&
+        !runCtx.fallbackToSingle) {
+      throw Exception('تعذر إكمال الجزء رقم ${chunk.index + 1} من التحميل');
     }
   }
 
@@ -825,7 +1065,8 @@ class DownloadEngine {
 
     final cancelToken = CancelToken();
     runCtx.cancelTokens.add(cancelToken);
-    IOSink? sink;
+    RandomAccessFile? raf;
+    final buffer = BytesBuilder(copy: false);
 
     try {
       final httpHeaders = _buildHttpHeaders(task.headers);
@@ -890,37 +1131,43 @@ class DownloadEngine {
           ? (existingBytes + rawLen)
           : task.totalBytes;
 
-      sink = partFile.openWrite(
+      runCtx.singleStreamTotal = expectedTotal;
+      runCtx.singleStreamDownloaded = existingBytes;
+
+      raf = await partFile.open(
         mode: existingBytes > 0 ? FileMode.append : FileMode.writeOnly,
       );
       int received = existingBytes;
 
       await for (final bytes in response.data!.stream) {
         if (runCtx.isPaused || runCtx.isCancelled) break;
-        sink.add(bytes);
+        buffer.add(bytes);
         received += bytes.length;
+        runCtx.singleStreamDownloaded = received;
         runCtx.bytesSinceLastTick += bytes.length;
 
-        final cur = _tasksMap[id];
-        if (cur != null) {
-          _tasksMap[id] = cur.copyWith(
-            totalBytes: expectedTotal > 0 ? expectedTotal : received,
-            downloadedBytes: received,
-          );
+        if (buffer.length >= _writeBufferThreshold) {
+          raf.writeFromSync(buffer.takeBytes());
         }
       }
 
-      await sink.flush();
-      await sink.close();
-      sink = null;
+      if (buffer.isNotEmpty) {
+        raf.writeFromSync(buffer.takeBytes());
+      }
+      await raf.flush();
+      await raf.close();
+      raf = null;
 
       if (runCtx.isPaused || runCtx.isCancelled) return;
 
       await _moveSinglePartToFinal(id, partFile, received);
     } finally {
-      if (sink != null) {
+      if (raf != null) {
         try {
-          await sink.close();
+          if (buffer.isNotEmpty) {
+            raf.writeFromSync(buffer.takeBytes());
+          }
+          await raf.close();
         } catch (_) {}
       }
       runCtx.cancelTokens.remove(cancelToken);
@@ -995,7 +1242,7 @@ class DownloadEngine {
     int totalReceivedBytes = 0;
     int nextIndex = 0;
 
-    final workerCount = math.min(math.max(task.chunksCount, 4), totalSegments);
+    final workerCount = math.min(math.max(task.chunksCount, 6), totalSegments);
 
     Future<void> worker() async {
       while (!runCtx.isPaused && !runCtx.isCancelled) {
@@ -1004,40 +1251,49 @@ class DownloadEngine {
 
         final segFile = File(_partFilePath(id, segIdx));
         if (!await segFile.exists() || await segFile.length() == 0) {
-          final segToken = CancelToken();
-          runCtx.cancelTokens.add(segToken);
-          try {
-            final resp = await _dio.get<List<int>>(
-              segmentUrls[segIdx],
-              cancelToken: segToken,
-              options: Options(
-                responseType: ResponseType.bytes,
-                headers: httpHeaders,
-              ),
-            );
-            final data = resp.data ?? const <int>[];
-            await segFile.writeAsBytes(data, flush: true);
-            totalReceivedBytes += data.length;
-            runCtx.bytesSinceLastTick += data.length;
-          } finally {
-            runCtx.cancelTokens.remove(segToken);
+          for (int segAttempt = 1; segAttempt <= 3; segAttempt++) {
+            if (runCtx.isPaused || runCtx.isCancelled) return;
+            final segToken = CancelToken();
+            runCtx.cancelTokens.add(segToken);
+            try {
+              final resp = await _dio.get<List<int>>(
+                segmentUrls[segIdx],
+                cancelToken: segToken,
+                options: Options(
+                  responseType: ResponseType.bytes,
+                  headers: httpHeaders,
+                ),
+              );
+              final data = resp.data ?? const <int>[];
+              await segFile.writeAsBytes(data, flush: true);
+              totalReceivedBytes += data.length;
+              runCtx.bytesSinceLastTick += data.length;
+              break;
+            } catch (_) {
+              if (segAttempt >= 3 ||
+                  runCtx.isPaused ||
+                  runCtx.isCancelled ||
+                  !_hasNetwork) {
+                rethrow;
+              }
+              await Future<void>.delayed(
+                Duration(milliseconds: 600 * segAttempt),
+              );
+            } finally {
+              runCtx.cancelTokens.remove(segToken);
+            }
           }
         } else {
           totalReceivedBytes += await segFile.length();
         }
 
         completedSegments++;
-        final cur = _tasksMap[id];
-        if (cur != null) {
-          final estimatedTotal = completedSegments > 0
-              ? ((totalReceivedBytes / completedSegments) * totalSegments)
-                  .round()
-              : totalReceivedBytes;
-          _tasksMap[id] = cur.copyWith(
-            downloadedBytes: totalReceivedBytes,
-            totalBytes: math.max(estimatedTotal, totalReceivedBytes),
-          );
-        }
+        final estimatedTotal = completedSegments > 0
+            ? ((totalReceivedBytes / completedSegments) * totalSegments).round()
+            : totalReceivedBytes;
+        runCtx.singleStreamDownloaded = totalReceivedBytes;
+        runCtx.singleStreamTotal =
+            math.max(estimatedTotal, totalReceivedBytes);
       }
     }
 
@@ -1047,7 +1303,7 @@ class DownloadEngine {
     task = _tasksMap[id]!;
     var finalName = task.fileName;
     if (finalName.toLowerCase().endsWith('.m3u8')) {
-      finalName = '${finalName.substring(0, finalName.length - 5)}.ts';
+      finalName = '${finalName.substring(0, finalName.length - 5)}.mp4';
       task = task.copyWith(fileName: finalName);
       _tasksMap[id] = task;
     }
@@ -1055,10 +1311,82 @@ class DownloadEngine {
     await _mergeSequentialFiles(id, totalSegments);
   }
 
-  Future<void> _mergePartFiles(String id) async {
-    final task = _tasksMap[id];
+  /// Fast 512 KB buffered merge sorted strictly by startByte ASC so dynamically stolen
+  /// chunks assemble with 100% byte-exact integrity.
+  Future<void> _mergeRuntimeChunks(
+    String id,
+    _ActiveRunContext runCtx,
+  ) async {
+    var task = _tasksMap[id];
     if (task == null) return;
-    await _mergeSequentialFiles(id, task.chunks.length);
+
+    task = task.copyWith(
+      status: DownloadStatus.merging,
+      speedBytesPerSec: 0,
+      clearEta: true,
+    );
+    _tasksMap[id] = task;
+    _emitTasks();
+
+    final sortedChunks = List<_RuntimeChunk>.from(runCtx.runtimeChunks)
+      ..sort((a, b) => a.startByte.compareTo(b.startByte));
+
+    final outputFile = File(task.filePath);
+    if (await outputFile.exists()) {
+      await outputFile.delete();
+    }
+
+    final outRaf = await outputFile.open(mode: FileMode.writeOnly);
+    final readBuf = Uint8List(_mergeBufferSize);
+    int totalWritten = 0;
+
+    try {
+      for (final chunk in sortedChunks) {
+        final expectedLen = chunk.totalBytes;
+        if (expectedLen <= 0) continue;
+
+        final partFile = File(_partFilePath(id, chunk.index));
+        if (!await partFile.exists()) {
+          throw Exception('ملف الجزء رقم ${chunk.index} مفقود أثناء الدمج');
+        }
+
+        final inRaf = await partFile.open(mode: FileMode.read);
+        int remaining = expectedLen;
+        try {
+          while (remaining > 0) {
+            final toRead = math.min(readBuf.length, remaining);
+            final bytesRead = await inRaf.readInto(readBuf, 0, toRead);
+            if (bytesRead <= 0) break;
+            await outRaf.writeFrom(readBuf, 0, bytesRead);
+            remaining -= bytesRead;
+            totalWritten += bytesRead;
+          }
+        } finally {
+          await inRaf.close();
+        }
+      }
+      await outRaf.flush();
+    } finally {
+      await outRaf.close();
+    }
+
+    await _cleanupPartFiles(id);
+
+    final completedTask = _tasksMap[id]!.copyWith(
+      status: DownloadStatus.completed,
+      totalBytes: totalWritten > 0 ? totalWritten : task.totalBytes,
+      downloadedBytes: totalWritten > 0 ? totalWritten : task.downloadedBytes,
+      speedBytesPerSec: 0,
+      clearEta: true,
+      completedAt: DateTime.now(),
+    );
+    _tasksMap[id] = completedTask;
+    await _db.upsertTask(completedTask);
+    _emitTasks();
+
+    await _notificationService.showDownloadCompletedNotification(
+      completedTask.fileName,
+    );
   }
 
   Future<void> _mergeSequentialFiles(String id, int partsCount) async {
@@ -1078,7 +1406,8 @@ class DownloadEngine {
       await outputFile.delete();
     }
 
-    final sink = outputFile.openWrite(mode: FileMode.writeOnly);
+    final outRaf = await outputFile.open(mode: FileMode.writeOnly);
+    final readBuf = Uint8List(_mergeBufferSize);
     int totalWritten = 0;
 
     try {
@@ -1087,14 +1416,21 @@ class DownloadEngine {
         if (!await partFile.exists()) {
           throw Exception('ملف الجزء رقم $i مفقود أثناء الدمج');
         }
-        await for (final block in partFile.openRead()) {
-          sink.add(block);
-          totalWritten += block.length;
+        final inRaf = await partFile.open(mode: FileMode.read);
+        try {
+          while (true) {
+            final bytesRead = await inRaf.readInto(readBuf);
+            if (bytesRead <= 0) break;
+            await outRaf.writeFrom(readBuf, 0, bytesRead);
+            totalWritten += bytesRead;
+          }
+        } finally {
+          await inRaf.close();
         }
       }
-      await sink.flush();
+      await outRaf.flush();
     } finally {
-      await sink.close();
+      await outRaf.close();
     }
 
     await _cleanupPartFiles(id);
@@ -1184,30 +1520,32 @@ class DownloadEngine {
     _emitTasks();
   }
 
-  void _updateChunkState(
-    String taskId,
-    int chunkIndex,
-    int downloadedBytes,
-    bool completed,
-  ) {
-    final task = _tasksMap[taskId];
-    if (task == null || chunkIndex >= task.chunks.length) return;
+  void _syncRuntimeChunksToTask(String id, _ActiveRunContext run) {
+    final task = _tasksMap[id];
+    if (task == null) return;
 
-    final updatedChunks = List<DownloadChunk>.from(task.chunks);
-    updatedChunks[chunkIndex] = updatedChunks[chunkIndex].copyWith(
-      downloadedBytes: downloadedBytes,
-      isCompleted: completed,
-    );
-
-    int totalDownloaded = 0;
-    for (final c in updatedChunks) {
-      totalDownloaded += c.downloadedBytes;
+    if (run.runtimeChunks.isNotEmpty) {
+      int sum = 0;
+      final sorted = List<_RuntimeChunk>.from(run.runtimeChunks)
+        ..sort((a, b) => a.startByte.compareTo(b.startByte));
+      final immutableChunks = <DownloadChunk>[];
+      for (final rc in sorted) {
+        final imm = rc.toImmutable();
+        sum += imm.downloadedBytes;
+        immutableChunks.add(imm);
+      }
+      _tasksMap[id] = task.copyWith(
+        downloadedBytes: sum,
+        chunks: immutableChunks,
+      );
+    } else if (run.singleStreamDownloaded > 0 || run.singleStreamTotal > 0) {
+      _tasksMap[id] = task.copyWith(
+        downloadedBytes: run.singleStreamDownloaded,
+        totalBytes: run.singleStreamTotal > 0
+            ? run.singleStreamTotal
+            : math.max(task.totalBytes, run.singleStreamDownloaded),
+      );
     }
-
-    _tasksMap[taskId] = task.copyWith(
-      chunks: updatedChunks,
-      downloadedBytes: totalDownloaded,
-    );
   }
 
   void _onPeriodicTick() {
@@ -1222,24 +1560,29 @@ class DownloadEngine {
       final task = _tasksMap[id];
       if (task == null || task.status != DownloadStatus.downloading) continue;
 
+      _syncRuntimeChunksToTask(id, run);
+      final syncedTask = _tasksMap[id]!;
+
       final elapsedMs = now.difference(run.lastTickTime).inMilliseconds;
       if (elapsedMs <= 0) continue;
 
       final instantSpeed = (run.bytesSinceLastTick * 1000.0) / elapsedMs;
-      final smoothedSpeed = task.speedBytesPerSec <= 0
+      final smoothedSpeed = syncedTask.speedBytesPerSec <= 0
           ? instantSpeed
-          : (task.speedBytesPerSec * 0.65) + (instantSpeed * 0.35);
+          : (syncedTask.speedBytesPerSec * 0.55) + (instantSpeed * 0.45);
 
       run.bytesSinceLastTick = 0;
       run.lastTickTime = now;
 
       int? eta;
-      if (smoothedSpeed > 64 && task.totalBytes > task.downloadedBytes) {
-        eta = ((task.totalBytes - task.downloadedBytes) / smoothedSpeed)
+      if (smoothedSpeed > 64 &&
+          syncedTask.totalBytes > syncedTask.downloadedBytes) {
+        eta = ((syncedTask.totalBytes - syncedTask.downloadedBytes) /
+                smoothedSpeed)
             .ceil();
       }
 
-      final updated = task.copyWith(
+      final updated = syncedTask.copyWith(
         speedBytesPerSec: smoothedSpeed,
         etaSeconds: eta,
         clearEta: eta == null,
@@ -1249,6 +1592,7 @@ class DownloadEngine {
 
       if (now.difference(run.lastDbSyncTime).inSeconds >= 2) {
         run.lastDbSyncTime = now;
+        unawaited(_db.replaceChunks(id, updated.chunks));
         unawaited(_db.updateTaskProgress(updated));
       }
     }
@@ -1355,8 +1699,11 @@ class DownloadEngine {
   void _pauseActiveForWifiWait() {
     for (final id in _activeRuns.keys.toList()) {
       final run = _activeRuns[id];
-      run?.isPaused = true;
-      run?.cancelAll('wifi_only');
+      if (run != null) {
+        run.isPaused = true;
+        _syncRuntimeChunksToTask(id, run);
+        run.cancelAll('wifi_only');
+      }
       final task = _tasksMap[id];
       if (task != null) {
         _tasksMap[id] = task.copyWith(

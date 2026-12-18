@@ -11,9 +11,9 @@ class SocialExtractorService {
   final Dio _dio = Dio(
     BaseOptions(
       connectTimeout: const Duration(seconds: 18),
-      receiveTimeout: const Duration(seconds: 20),
+      receiveTimeout: const Duration(seconds: 22),
       followRedirects: true,
-      maxRedirects: 8,
+      maxRedirects: 10,
     ),
   );
 
@@ -41,124 +41,475 @@ class SocialExtractorService {
     }
   }
 
-  /// Extracts TikTok videos (HD & SD without watermark) and exact-size MP3 audio.
-  Future<ExtractedMediaInfo> _extractTikTok(String url) async {
+  /// Bulletproof 4-Strategy TikTok Extractor (Short-link resolution -> TikWM GET/retry ->
+  /// Direct TikTok Web Hydration with captured tt_chain_token cookies -> Embed v2 API -> OpenGraph).
+  Future<ExtractedMediaInfo> _extractTikTok(String rawUrl) async {
+    final canonicalUrl = await _resolveRedirectUrl(rawUrl);
+    final videoId = _extractTikTokVideoId(canonicalUrl) ??
+        _extractTikTokVideoId(rawUrl);
+
+    // Strategy 1: TikWM API (GET with hd=1, automatic retry on 1 req/sec rate limit)
+    final tikwmResult = await _tryTikwmExtraction(canonicalUrl);
+    if (tikwmResult != null) return tikwmResult;
+
+    // Strategy 2: Direct TikTok Web Hydration (__UNIVERSAL_DATA_FOR_REHYDRATION__ / SIGI_STATE)
+    // Captures session cookies (tt_chain_token / ttwid) required by TikTok CDN to prevent 403!
+    final webHydrationResult = await _tryTikTokWebHydration(canonicalUrl);
+    if (webHydrationResult != null) return webHydrationResult;
+
+    // Strategy 3: TikTok Embed v2 Endpoint (works even when main page triggers challenge)
+    if (videoId != null) {
+      final embedResult = await _tryTikTokEmbed(canonicalUrl, videoId);
+      if (embedResult != null) return embedResult;
+    }
+
+    // Strategy 4: Generic OpenGraph fallback
+    return _extractGenericOpenGraph(canonicalUrl, SocialPlatform.tiktok);
+  }
+
+  Future<String> _resolveRedirectUrl(String url) async {
     try {
-      final resp = await _dio.post<Map<String, dynamic>>(
-        'https://www.tikwm.com/api/',
-        data: {'url': url, 'hd': 1},
+      final resp = await _dio.get<ResponseBody>(
+        url,
         options: Options(
-          contentType: Headers.formUrlEncodedContentType,
+          responseType: ResponseType.stream,
+          headers: const {
+            'User-Agent': _mobileUA,
+            'Accept': 'text/html,*/*',
+          },
+          validateStatus: (s) => s != null && s < 400,
+        ),
+      );
+      await resp.data?.stream.listen((_) {}).cancel();
+      final resolved = resp.realUri.toString();
+      if (resolved.startsWith('http')) {
+        // Strip noisy tracking params while keeping canonical path
+        final uri = Uri.tryParse(resolved);
+        if (uri != null && uri.host.contains('tiktok.com')) {
+          return '${uri.scheme}://${uri.host}${uri.path}';
+        }
+        return resolved;
+      }
+    } catch (_) {}
+    return url;
+  }
+
+  String? _extractTikTokVideoId(String url) {
+    final m = RegExp(r'/(?:video|photo)/(\d{10,25})').firstMatch(url);
+    return m?.group(1);
+  }
+
+  Future<ExtractedMediaInfo?> _tryTikwmExtraction(String url) async {
+    for (int attempt = 0; attempt < 2; attempt++) {
+      try {
+        final resp = await _dio.get<dynamic>(
+          'https://www.tikwm.com/api/',
+          queryParameters: {'url': url, 'hd': 1},
+          options: Options(
+            responseType: ResponseType.json,
+            headers: const {
+              'User-Agent': _desktopUA,
+              'Accept': 'application/json, text/plain, */*',
+              'Referer': 'https://www.tikwm.com/',
+            },
+          ),
+        );
+
+        final dynamic rawBody = resp.data is String
+            ? jsonDecode(resp.data as String)
+            : resp.data;
+        if (rawBody is! Map) continue;
+
+        final code = rawBody['code'];
+        if (code == -1 && attempt == 0) {
+          // TikWM free tier 1 req/sec rate limit — brief backoff and retry
+          await Future<void>.delayed(const Duration(milliseconds: 1250));
+          continue;
+        }
+
+        if (code == 0 && rawBody['data'] is Map) {
+          final data = Map<String, dynamic>.from(rawBody['data'] as Map);
+          final title = (data['title']?.toString().trim().isNotEmpty ?? false)
+              ? data['title'].toString().trim()
+              : 'TikTok_${data['id'] ?? DateTime.now().millisecondsSinceEpoch}';
+          final author = (data['author'] is Map)
+              ? data['author']['nickname']?.toString()
+              : null;
+          final cover = _resolveTikwmUrl(data['cover']?.toString());
+          final durationSec = (data['duration'] as num?)?.toInt();
+
+          final hdPlay = _resolveTikwmUrl(data['hdplay']?.toString());
+          final sdPlay = _resolveTikwmUrl(data['play']?.toString());
+          final wmPlay = _resolveTikwmUrl(data['wmplay']?.toString());
+          final musicUrl = _resolveTikwmUrl(data['music']?.toString());
+
+          int hdSize = (data['hd_size'] as num?)?.toInt() ?? 0;
+          int sdSize = (data['size'] as num?)?.toInt() ?? 0;
+
+          final options = <MediaQualityOption>[];
+          final seenUrls = <String>{};
+
+          if (hdPlay != null && hdPlay.isNotEmpty && seenUrls.add(hdPlay)) {
+            final headers = _headersForTikTokCdn(hdPlay);
+            if (hdSize <= 0) {
+              hdSize = await _safeProbeSize(hdPlay, headers);
+            }
+            options.add(
+              MediaQualityOption(
+                id: 'tt_hd_nowm',
+                label: 'جودة عالية HD (بدون علامة مائية)',
+                badge: 'بدون علامة • HD',
+                formatLabel: 'MP4',
+                directUrl: hdPlay,
+                extension: 'mp4',
+                expectedBytes: hdSize,
+                headers: headers,
+              ),
+            );
+          }
+
+          if (sdPlay != null &&
+              sdPlay.isNotEmpty &&
+              seenUrls.add(sdPlay) &&
+              (sdSize == 0 || sdSize != hdSize)) {
+            final headers = _headersForTikTokCdn(sdPlay);
+            if (sdSize <= 0) {
+              sdSize = await _safeProbeSize(sdPlay, headers);
+            }
+            options.add(
+              MediaQualityOption(
+                id: 'tt_sd_nowm',
+                label: 'جودة قياسية SD (بدون علامة مائية)',
+                badge: 'بدون علامة • SD',
+                formatLabel: 'MP4',
+                directUrl: sdPlay,
+                extension: 'mp4',
+                expectedBytes: sdSize,
+                headers: headers,
+              ),
+            );
+          }
+
+          if (options.isEmpty &&
+              wmPlay != null &&
+              wmPlay.isNotEmpty &&
+              seenUrls.add(wmPlay)) {
+            final headers = _headersForTikTokCdn(wmPlay);
+            final wmSize = (data['wm_size'] as num?)?.toInt() ??
+                await _safeProbeSize(wmPlay, headers);
+            options.add(
+              MediaQualityOption(
+                id: 'tt_wm',
+                label: 'فيديو MP4',
+                badge: 'فيديو + صوت',
+                formatLabel: 'MP4',
+                directUrl: wmPlay,
+                extension: 'mp4',
+                expectedBytes: wmSize,
+                headers: headers,
+              ),
+            );
+          }
+
+          if (musicUrl != null &&
+              musicUrl.isNotEmpty &&
+              seenUrls.add(musicUrl)) {
+            final headers = _headersForTikTokCdn(musicUrl);
+            final audioProbe = await _safeProbeAudio(musicUrl, headers);
+            options.add(
+              MediaQualityOption(
+                id: 'tt_audio_mp3',
+                label: 'الصوت الأصلي المرفق',
+                badge: 'صوت نقي • ${audioProbe.format}',
+                formatLabel: audioProbe.format,
+                directUrl: musicUrl,
+                extension: audioProbe.ext,
+                expectedBytes: audioProbe.bytes,
+                isAudioOnly: true,
+                supportsMultiChunk: false,
+                headers: headers,
+              ),
+            );
+          }
+
+          if (options.isNotEmpty) {
+            return ExtractedMediaInfo(
+              originalUrl: url,
+              platform: SocialPlatform.tiktok,
+              title: title,
+              author: author,
+              thumbnailUrl: cover,
+              duration: durationSec != null && durationSec > 0
+                  ? Duration(seconds: durationSec)
+                  : null,
+              qualities: options,
+            );
+          }
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /// Parses TikTok's official web hydration JSON and binds the exact session Cookie header.
+  Future<ExtractedMediaInfo?> _tryTikTokWebHydration(String url) async {
+    try {
+      final resp = await _dio.get<String>(
+        url,
+        options: Options(
+          responseType: ResponseType.plain,
           headers: const {
             'User-Agent': _desktopUA,
-            'Accept': 'application/json, */*',
-            'Referer': 'https://www.tikwm.com/',
+            'Accept':
+                'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
           },
         ),
       );
 
-      final body = resp.data;
-      if (body != null && body['code'] == 0 && body['data'] is Map) {
-        final data = body['data'] as Map<String, dynamic>;
-        final title = (data['title']?.toString().trim().isNotEmpty ?? false)
-            ? data['title'].toString().trim()
-            : 'TikTok_${data['id'] ?? DateTime.now().millisecondsSinceEpoch}';
-        final author = (data['author'] is Map)
-            ? data['author']['nickname']?.toString()
-            : null;
-        final cover = _resolveTikwmUrl(data['cover']?.toString());
-        final durationSec = (data['duration'] as num?)?.toInt();
+      final html = resp.data ?? '';
+      final cookies = (resp.headers['set-cookie'] ?? const <String>[])
+          .map((c) => c.split(';').first.trim())
+          .where((c) => c.isNotEmpty)
+          .join('; ');
 
-        final hdPlay = _resolveTikwmUrl(data['hdplay']?.toString());
-        final sdPlay = _resolveTikwmUrl(data['play']?.toString());
-        final musicUrl = _resolveTikwmUrl(data['music']?.toString());
+      final jsonMatch = RegExp(
+        r'<script[^>]+id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>',
+        dotAll: true,
+      ).firstMatch(html);
 
-        int hdSize = (data['hd_size'] as num?)?.toInt() ?? 0;
-        int sdSize = (data['size'] as num?)?.toInt() ?? 0;
+      if (jsonMatch == null) return null;
+      final decoded = jsonDecode(jsonMatch.group(1)!) as Map<String, dynamic>;
+      final defaultScope =
+          decoded['__DEFAULT_SCOPE__'] as Map<String, dynamic>?;
+      final videoDetail =
+          defaultScope?['webapp.video-detail'] as Map<String, dynamic>?;
+      final itemStruct =
+          (videoDetail?['itemInfo'] as Map<String, dynamic>?)?['itemStruct']
+              as Map<String, dynamic>?;
 
-        const mediaHeaders = {
-          'User-Agent': _desktopUA,
-          'Accept': '*/*',
-          'Referer': 'https://www.tiktok.com/',
-        };
+      if (itemStruct == null) return null;
 
-        final options = <MediaQualityOption>[];
-        final seenUrls = <String>{};
+      final desc = (itemStruct['desc']?.toString().trim().isNotEmpty ?? false)
+          ? itemStruct['desc'].toString().trim()
+          : 'TikTok_${itemStruct['id'] ?? DateTime.now().millisecondsSinceEpoch}';
+      final author = (itemStruct['author'] is Map)
+          ? itemStruct['author']['nickname']?.toString()
+          : null;
+      final videoObj = itemStruct['video'] as Map<String, dynamic>?;
+      final musicObj = itemStruct['music'] as Map<String, dynamic>?;
+      final cover = videoObj?['originCover']?.toString() ??
+          videoObj?['cover']?.toString();
+      final durationSec = (videoObj?['duration'] as num?)?.toInt();
 
-        if (hdPlay != null && hdPlay.isNotEmpty && seenUrls.add(hdPlay)) {
-          if (hdSize <= 0) {
-            hdSize = await _safeProbeSize(hdPlay, mediaHeaders);
+      final cdnHeaders = <String, String>{
+        'User-Agent': _desktopUA,
+        'Accept': '*/*',
+        'Referer': 'https://www.tiktok.com/',
+        if (cookies.isNotEmpty) 'Cookie': cookies,
+      };
+
+      final options = <MediaQualityOption>[];
+      final seenUrls = <String>{};
+
+      // Check bitrateInfo list for highest quality MP4 stream
+      final bitrateInfo = videoObj?['bitrateInfo'];
+      if (bitrateInfo is List) {
+        final candidates = <({String url, int size, String gear})>[];
+        for (final entry in bitrateInfo) {
+          if (entry is! Map) continue;
+          final playAddr = entry['PlayAddr'];
+          if (playAddr is! Map) continue;
+          final urlList = playAddr['UrlList'];
+          if (urlList is! List || urlList.isEmpty) continue;
+          final streamUrl = urlList.first.toString();
+          final size = int.tryParse('${playAddr['DataSize'] ?? 0}') ?? 0;
+          final gear = entry['GearName']?.toString() ?? '';
+          if (streamUrl.startsWith('http')) {
+            candidates.add((url: streamUrl, size: size, gear: gear));
           }
+        }
+        candidates.sort((a, b) => b.size.compareTo(a.size));
+
+        if (candidates.isNotEmpty && seenUrls.add(candidates.first.url)) {
+          final best = candidates.first;
+          final size = best.size > 0
+              ? best.size
+              : await _safeProbeSize(best.url, cdnHeaders);
           options.add(
             MediaQualityOption(
-              id: 'tt_hd_nowm',
-              label: 'جودة عالية HD (بدون علامة مائية)',
-              badge: 'بدون علامة • HD',
+              id: 'tt_direct_hd',
+              label: 'جودة عالية HD (مباشر)',
+              badge: 'فيديو + صوت • HD',
               formatLabel: 'MP4',
-              directUrl: hdPlay,
+              directUrl: best.url,
               extension: 'mp4',
-              expectedBytes: hdSize,
-              headers: mediaHeaders,
+              expectedBytes: size,
+              headers: cdnHeaders,
             ),
-          );
-        }
-
-        if (sdPlay != null &&
-            sdPlay.isNotEmpty &&
-            seenUrls.add(sdPlay) &&
-            sdSize != hdSize) {
-          if (sdSize <= 0) {
-            sdSize = await _safeProbeSize(sdPlay, mediaHeaders);
-          }
-          options.add(
-            MediaQualityOption(
-              id: 'tt_sd_nowm',
-              label: 'جودة قياسية SD (بدون علامة مائية)',
-              badge: 'بدون علامة • SD',
-              formatLabel: 'MP4',
-              directUrl: sdPlay,
-              extension: 'mp4',
-              expectedBytes: sdSize,
-              headers: mediaHeaders,
-            ),
-          );
-        }
-
-        if (musicUrl != null && musicUrl.isNotEmpty && seenUrls.add(musicUrl)) {
-          final audioProbe = await _safeProbeAudio(musicUrl, mediaHeaders);
-          options.add(
-            MediaQualityOption(
-              id: 'tt_audio_mp3',
-              label: 'الصوت الأصلي المرفق',
-              badge: 'صوت نقي • ${audioProbe.format}',
-              formatLabel: audioProbe.format,
-              directUrl: musicUrl,
-              extension: audioProbe.ext,
-              expectedBytes: audioProbe.bytes,
-              isAudioOnly: true,
-              supportsMultiChunk: false,
-              headers: mediaHeaders,
-            ),
-          );
-        }
-
-        if (options.isNotEmpty) {
-          return ExtractedMediaInfo(
-            originalUrl: url,
-            platform: SocialPlatform.tiktok,
-            title: title,
-            author: author,
-            thumbnailUrl: cover,
-            duration: durationSec != null && durationSec > 0
-                ? Duration(seconds: durationSec)
-                : null,
-            qualities: options,
           );
         }
       }
-    } catch (_) {}
 
-    return _extractGenericOpenGraph(url, SocialPlatform.tiktok);
+      final playAddr = videoObj?['playAddr']?.toString();
+      if (playAddr != null &&
+          playAddr.startsWith('http') &&
+          seenUrls.add(playAddr)) {
+        final size = await _safeProbeSize(playAddr, cdnHeaders);
+        options.add(
+          MediaQualityOption(
+            id: 'tt_direct_sd',
+            label: 'جودة قياسية MP4',
+            badge: 'فيديو + صوت',
+            formatLabel: 'MP4',
+            directUrl: playAddr,
+            extension: 'mp4',
+            expectedBytes: size,
+            headers: cdnHeaders,
+          ),
+        );
+      }
+
+      final musicPlayUrl = musicObj?['playUrl']?.toString();
+      if (musicPlayUrl != null &&
+          musicPlayUrl.startsWith('http') &&
+          seenUrls.add(musicPlayUrl)) {
+        final audioProbe = await _safeProbeAudio(musicPlayUrl, cdnHeaders);
+        options.add(
+          MediaQualityOption(
+            id: 'tt_direct_audio',
+            label: 'الصوت الأصلي المرفق',
+            badge: 'صوت نقي • ${audioProbe.format}',
+            formatLabel: audioProbe.format,
+            directUrl: musicPlayUrl,
+            extension: audioProbe.ext,
+            expectedBytes: audioProbe.bytes,
+            isAudioOnly: true,
+            supportsMultiChunk: false,
+            headers: cdnHeaders,
+          ),
+        );
+      }
+
+      if (options.isEmpty) return null;
+
+      return ExtractedMediaInfo(
+        originalUrl: url,
+        platform: SocialPlatform.tiktok,
+        title: _cleanSocialTitle(desc),
+        author: author,
+        thumbnailUrl: cover,
+        duration: durationSec != null && durationSec > 0
+            ? Duration(seconds: durationSec)
+            : null,
+        qualities: options,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// TikTok public embed endpoint fallback.
+  Future<ExtractedMediaInfo?> _tryTikTokEmbed(
+    String originalUrl,
+    String videoId,
+  ) async {
+    try {
+      final resp = await _dio.get<String>(
+        'https://www.tiktok.com/embed/v2/$videoId',
+        options: Options(
+          responseType: ResponseType.plain,
+          headers: const {
+            'User-Agent': _mobileUA,
+            'Accept': 'text/html,*/*',
+          },
+        ),
+      );
+      final html = resp.data ?? '';
+      final cookies = (resp.headers['set-cookie'] ?? const <String>[])
+          .map((c) => c.split(';').first.trim())
+          .where((c) => c.isNotEmpty)
+          .join('; ');
+
+      final match = RegExp(
+        r'<script[^>]+id="__FRONTITY_CONNECT_STATE__"[^>]*>(.*?)</script>',
+        dotAll: true,
+      ).firstMatch(html);
+      if (match == null) return null;
+
+      final decoded = jsonDecode(match.group(1)!) as Map<String, dynamic>;
+      final sourceData =
+          (decoded['source'] as Map<String, dynamic>?)?['data']
+              as Map<String, dynamic>?;
+      if (sourceData == null) return null;
+
+      Map<String, dynamic>? videoData;
+      for (final val in sourceData.values) {
+        if (val is Map && val['videoData'] is Map) {
+          videoData = Map<String, dynamic>.from(val['videoData'] as Map);
+          break;
+        }
+      }
+      if (videoData == null) return null;
+
+      final itemInfos = videoData['itemInfos'] as Map<String, dynamic>?;
+      final urls = (itemInfos?['video'] as Map<String, dynamic>?)?['urls'];
+      if (urls is! List || urls.isEmpty) return null;
+
+      final videoUrl = urls.first.toString();
+      if (!videoUrl.startsWith('http')) return null;
+
+      final cdnHeaders = <String, String>{
+        'User-Agent': _mobileUA,
+        'Accept': '*/*',
+        'Referer': 'https://www.tiktok.com/',
+        if (cookies.isNotEmpty) 'Cookie': cookies,
+      };
+
+      final size = await _safeProbeSize(videoUrl, cdnHeaders);
+      final title = itemInfos?['text']?.toString().trim() ??
+          'TikTok_$videoId';
+      final covers = itemInfos?['covers'];
+      final cover = (covers is List && covers.isNotEmpty)
+          ? covers.first.toString()
+          : null;
+
+      return ExtractedMediaInfo(
+        originalUrl: originalUrl,
+        platform: SocialPlatform.tiktok,
+        title: _cleanSocialTitle(title),
+        thumbnailUrl: cover,
+        qualities: [
+          MediaQualityOption(
+            id: 'tt_embed_mp4',
+            label: 'جودة الفيديو المباشرة',
+            badge: 'فيديو + صوت',
+            formatLabel: 'MP4',
+            directUrl: videoUrl,
+            extension: 'mp4',
+            expectedBytes: size,
+            headers: cdnHeaders,
+          ),
+        ],
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Map<String, String> _headersForTikTokCdn(String targetUrl) {
+    final lower = targetUrl.toLowerCase();
+    if (lower.contains('tikwm.com')) {
+      return const {
+        'User-Agent': _desktopUA,
+        'Accept': '*/*',
+        'Referer': 'https://www.tikwm.com/',
+      };
+    }
+    return const {
+      'User-Agent': _desktopUA,
+      'Accept': '*/*',
+    };
   }
 
   String? _resolveTikwmUrl(String? raw) {
@@ -400,7 +751,7 @@ class SocialExtractorService {
 
     if (videoUrl == null || !videoUrl.startsWith('http')) {
       throw Exception(
-        'لم يتم العثور على رابط فيديو مباشر — استخدم المتصفح الذكي المدمج لالتقاط الوسائط',
+        'لم يتم العثور على رابط فيديو مباشر — افتح الرابط في المتصفح الذكي لالتقاط الفيديو تلقائياً',
       );
     }
 

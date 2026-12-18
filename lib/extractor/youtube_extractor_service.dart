@@ -5,30 +5,81 @@ import 'models/extracted_media.dart';
 class YoutubeExtractorService {
   static const String metaYtVideoIdKey = 'X-Zaid-Yt-Video-Id';
   static const String metaYtStreamTagKey = 'X-Zaid-Yt-Stream-Tag';
+  static const String metaYtHeightKey = 'X-Zaid-Yt-Height';
+  static const String metaYtIsAudioKey = 'X-Zaid-Yt-Is-Audio';
+
+  /// Fetches a comprehensive StreamManifest using YoutubeExplode's most reliable
+  /// non-PO-token clients (androidSdkless default -> tv -> ios -> androidVr -> androidMusic).
+  static Future<StreamManifest> fetchResilientManifest(
+    YoutubeExplode yt,
+    dynamic videoId,
+  ) async {
+    final collected = <StreamInfo>[];
+    final seenKeys = <String>{};
+
+    void addStreams(Iterable<StreamInfo> streams) {
+      for (final s in streams) {
+        final key = '${s.runtimeType}_${s.tag}';
+        if (seenKeys.add(key)) {
+          collected.add(s);
+        }
+      }
+    }
+
+    // 1. Default library client (androidSdkless + built-in tv fallback — no PO Token / no 403)
+    try {
+      final primary = await yt.videos.streams.getManifest(videoId);
+      addStreams(primary.streams);
+    } catch (_) {}
+
+    // 2. Fallback & enrichment clients for music, Shorts, HLS HD muxed, or restricted videos
+    final extraClients = <List<YoutubeApiClient>>[
+      [YoutubeApiClient.ios],
+      [YoutubeApiClient.safari],
+      [YoutubeApiClient.androidVr],
+      [YoutubeApiClient.tv],
+      [YoutubeApiClient.androidMusic],
+    ];
+
+    for (final clientList in extraClients) {
+      // Stop once we already have muxed/HLS video AND audio streams from primary+iOS
+      final hasAudio = collected.whereType<AudioOnlyStreamInfo>().isNotEmpty;
+      final hasGoodVideo = collected.whereType<MuxedStreamInfo>().isNotEmpty &&
+          (collected.whereType<HlsMuxedStreamInfo>().isNotEmpty ||
+              collected.whereType<VideoOnlyStreamInfo>().any(
+                    (v) => v.videoResolution.height >= 720,
+                  ));
+      if (hasAudio && hasGoodVideo) break;
+
+      try {
+        final extra = await yt.videos.streams.getManifest(
+          videoId,
+          ytClients: clientList,
+        );
+        addStreams(extra.streams);
+      } catch (_) {}
+    }
+
+    if (collected.isEmpty) {
+      throw Exception(
+        'تعذر جلب روابط البث لهذا الفيديو (قد يكون خاصاً أو مقيداً بالعمر — جرّب فتحه في المتصفح الذكي)',
+      );
+    }
+
+    return StreamManifest(collected);
+  }
 
   Future<ExtractedMediaInfo> extract(String url) async {
     final yt = YoutubeExplode();
     try {
       final parsedId = VideoId.parseVideoId(url.trim()) ?? url.trim();
       final video = await yt.videos.get(parsedId);
+      final manifest = await fetchResilientManifest(yt, video.id);
 
-      StreamManifest manifest;
-      try {
-        manifest = await yt.videos.streams.getManifest(
-          video.id,
-          ytClients: [
-            YoutubeApiClient.androidVr,
-            YoutubeApiClient.safari,
-          ],
-        );
-      } catch (_) {
-        manifest = await yt.videos.streams.getManifest(video.id);
-      }
-
-      final options = <MediaQualityOption>[];
+      final videoOptions = <MediaQualityOption>[];
       final seenVideoHeights = <int>{};
 
-      // 1. Combined Video + Audio (Muxed) streams sorted highest to lowest resolution
+      // 1. Combined Video + Audio (Muxed MP4/WEBM)
       final muxedList = manifest.muxed.toList()
         ..sort((a, b) {
           final hCmp = b.videoResolution.height.compareTo(
@@ -42,35 +93,67 @@ class YoutubeExtractorService {
 
       for (final stream in muxedList) {
         final height = stream.videoResolution.height;
-        if (height <= 0 || seenVideoHeights.contains(height)) continue;
-        seenVideoHeights.add(height);
+        if (height <= 0 || !seenVideoHeights.add(height)) continue;
 
         final ext = stream.container.name.toLowerCase() == 'webm'
             ? 'webm'
             : 'mp4';
-        final fmt = ext.toUpperCase();
 
-        options.add(
+        videoOptions.add(
           MediaQualityOption(
             id: 'yt_muxed_${height}_$ext',
             label: _resolutionTitle(height),
-            badge: 'فيديو + صوت',
-            formatLabel: fmt,
+            badge: 'فيديو + صوت • مباشر',
+            formatLabel: ext.toUpperCase(),
             directUrl: stream.url.toString(),
             extension: ext,
             expectedBytes: stream.size.totalBytes,
             isAudioOnly: false,
-            supportsMultiChunk: true,
+            supportsMultiChunk: _canSafelyMultiChunkYoutube(stream.url),
             headers: _buildStreamHeaders(
               streamUrl: stream.url,
               videoId: video.id.value,
               streamTag: stream.tag,
+              height: height,
+              isAudio: false,
             ),
           ),
         );
       }
 
-      // 2. Additional HD Video resolutions not present in muxed (1080p / 720p / 480p / 360p)
+      // 2. HLS Muxed Streams (720p / 1080p WITH audio from iOS/Safari client!)
+      final hlsMuxedList = manifest.hls.whereType<HlsMuxedStreamInfo>().toList()
+        ..sort(
+          (a, b) => b.videoResolution.height.compareTo(a.videoResolution.height),
+        );
+
+      for (final hls in hlsMuxedList) {
+        final height = hls.videoResolution.height;
+        if (height < 480 || !seenVideoHeights.add(height)) continue;
+
+        videoOptions.add(
+          MediaQualityOption(
+            id: 'yt_hls_${height}_ts',
+            label: _resolutionTitle(height),
+            badge: 'فيديو + صوت • HLS متزامن',
+            formatLabel: 'MP4/HLS',
+            directUrl: hls.url.toString(),
+            extension: 'm3u8',
+            expectedBytes: hls.size.totalBytes,
+            isAudioOnly: false,
+            supportsMultiChunk: true,
+            headers: _buildStreamHeaders(
+              streamUrl: hls.url,
+              videoId: video.id.value,
+              streamTag: hls.tag,
+              height: height,
+              isAudio: false,
+            ),
+          ),
+        );
+      }
+
+      // 3. Additional HD Video-only resolutions (1080p / 720p / 480p / 360p) not yet present
       const standardHeights = [1080, 720, 480, 360];
       final videoOnlyCandidates = manifest.videoOnly.toList()
         ..sort((a, b) {
@@ -94,36 +177,38 @@ class YoutubeExtractorService {
         final ext = match.container.name.toLowerCase() == 'webm'
             ? 'webm'
             : 'mp4';
-        final fmt = ext.toUpperCase();
 
-        options.add(
+        videoOptions.add(
           MediaQualityOption(
-            id: 'yt_hd_${targetH}_$ext',
+            id: 'yt_vo_${targetH}_$ext',
             label: _resolutionTitle(targetH),
-            badge: targetH >= 1080 ? 'Full HD' : (targetH >= 720 ? 'HD' : 'SD'),
-            formatLabel: fmt,
+            badge: targetH >= 1080
+                ? 'Full HD (فيديو فقط)'
+                : (targetH >= 720 ? 'HD (فيديو فقط)' : 'SD (فيديو فقط)'),
+            formatLabel: ext.toUpperCase(),
             directUrl: match.url.toString(),
             extension: ext,
             expectedBytes: match.size.totalBytes,
             isAudioOnly: false,
-            supportsMultiChunk: true,
+            supportsMultiChunk: _canSafelyMultiChunkYoutube(match.url),
             headers: _buildStreamHeaders(
               streamUrl: match.url,
               videoId: video.id.value,
               streamTag: match.tag,
+              height: targetH,
+              isAudio: false,
             ),
           ),
         );
       }
 
-      // Sort video options strictly from highest resolution to lowest
-      final videoOptions = options.where((o) => !o.isAudioOnly).toList()
-        ..sort((a, b) => _extractHeight(b.label).compareTo(_extractHeight(a.label)));
+      videoOptions.sort(
+        (a, b) => _extractHeight(b.label).compareTo(_extractHeight(a.label)),
+      );
 
-      // 3. Audio-Only streams: true format (M4A for mp4 AAC, WEBM for Opus), deduplicated by format + bitrate tier
+      // 4. Audio-Only streams: true M4A (AAC) and WEBM (Opus) deduplicated by format + tier
       final audioStreams = manifest.audioOnly.toList()
         ..sort((a, b) {
-          // Prefer M4A (mp4 container) first for universal Android media player support
           final aIsMp4 = a.container.name.toLowerCase() == 'mp4';
           final bIsMp4 = b.container.name.toLowerCase() == 'mp4';
           if (aIsMp4 && !bIsMp4) return -1;
@@ -139,14 +224,12 @@ class YoutubeExtractorService {
         final realExt = rawContainer == 'mp4' ? 'm4a' : rawContainer;
         final realFormat = realExt.toUpperCase();
         final kbps = (audio.bitrate.bitsPerSecond / 1000).round();
-        // Bucket bitrates (e.g. 128-165 -> High, 60-96 -> Medium, <60 -> Low) to prevent near-identical duplicates
         final tierBucket = kbps >= 110
             ? 'high'
             : (kbps >= 65 ? 'med' : 'low');
         final dedupKey = '${realFormat}_$tierBucket';
 
-        if (seenAudioKeys.contains(dedupKey)) continue;
-        seenAudioKeys.add(dedupKey);
+        if (!seenAudioKeys.add(dedupKey)) continue;
 
         final qualityDesc = kbps >= 110
             ? 'جودة صوت عالية'
@@ -162,12 +245,13 @@ class YoutubeExtractorService {
             extension: realExt,
             expectedBytes: audio.size.totalBytes,
             isAudioOnly: true,
-            // Audio streams use direct stream / single-thread to avoid HTTP 403 Range blocks
             supportsMultiChunk: false,
             headers: _buildStreamHeaders(
               streamUrl: audio.url,
               videoId: video.id.value,
               streamTag: audio.tag,
+              height: 0,
+              isAudio: true,
             ),
           ),
         );
@@ -192,25 +276,34 @@ class YoutubeExtractorService {
     }
   }
 
+  /// Android/iOS YouTube URLs accept parallel Range chunks when using matching client UA;
+  /// DownloadEngine also automatically falls back to Single-thread / YoutubeExplode stream on 403.
+  bool _canSafelyMultiChunkYoutube(Uri url) => true;
+
   Map<String, String> _buildStreamHeaders({
     required Uri streamUrl,
     required String videoId,
     required int streamTag,
+    required int height,
+    required bool isAudio,
   }) {
     final clientParam = (streamUrl.queryParameters['c'] ?? '').toUpperCase();
     String userAgent;
-    if (clientParam.contains('IOS') || clientParam.contains('SAFARI')) {
+    if (clientParam.contains('IOS')) {
       userAgent =
-          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
+          'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
     } else if (clientParam.contains('ANDROID_VR')) {
       userAgent =
           'com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1) gzip';
     } else if (clientParam.contains('ANDROID')) {
       userAgent =
-          'com.google.android.youtube/19.29.37 (Linux; U; Android 14; en_US) gzip';
+          'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip';
+    } else if (clientParam.contains('TV')) {
+      userAgent =
+          'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version,gzip(gfe)';
     } else {
       userAgent =
-          'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15';
     }
 
     return {
@@ -218,10 +311,10 @@ class YoutubeExtractorService {
       'Accept': '*/*',
       'Accept-Encoding': 'identity',
       'Connection': 'keep-alive',
-      'Origin': 'https://www.youtube.com',
-      'Referer': 'https://www.youtube.com/',
       metaYtVideoIdKey: videoId,
       metaYtStreamTagKey: '$streamTag',
+      metaYtHeightKey: '$height',
+      metaYtIsAudioKey: isAudio ? '1' : '0',
     };
   }
 

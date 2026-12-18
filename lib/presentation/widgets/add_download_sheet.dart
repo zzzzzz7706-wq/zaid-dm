@@ -15,15 +15,39 @@ import '../providers/app_providers.dart';
 
 class AddDownloadSheet extends ConsumerStatefulWidget {
   final String? initialUrl;
+  final String? initialFileName;
+  final int? initialTotalBytes;
+  final String? initialMimeType;
+  final Map<String, String>? initialHeaders;
 
-  const AddDownloadSheet({super.key, this.initialUrl});
+  const AddDownloadSheet({
+    super.key,
+    this.initialUrl,
+    this.initialFileName,
+    this.initialTotalBytes,
+    this.initialMimeType,
+    this.initialHeaders,
+  });
 
-  static Future<void> show(BuildContext context, {String? initialUrl}) {
+  static Future<void> show(
+    BuildContext context, {
+    String? initialUrl,
+    String? initialFileName,
+    int? initialTotalBytes,
+    String? initialMimeType,
+    Map<String, String>? initialHeaders,
+  }) {
     return showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (_) => AddDownloadSheet(initialUrl: initialUrl),
+      builder: (_) => AddDownloadSheet(
+        initialUrl: initialUrl,
+        initialFileName: initialFileName,
+        initialTotalBytes: initialTotalBytes,
+        initialMimeType: initialMimeType,
+        initialHeaders: initialHeaders,
+      ),
     );
   }
 
@@ -40,6 +64,7 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
 
   bool _isProbing = false;
   UrlProbeResult? _probeResult;
+  Map<String, String> _resolvedHeaders = const {};
   FileCategory _category = FileCategory.other;
   late int _chunks;
   late String _saveDir;
@@ -50,10 +75,37 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
     final settings = ref.read(settingsProvider);
     _chunks = settings.defaultChunks;
     _saveDir = settings.defaultSavePath;
+    _resolvedHeaders = widget.initialHeaders ?? const {};
     _urlCtrl = TextEditingController(text: widget.initialUrl ?? '');
-    _nameCtrl = TextEditingController();
+    _nameCtrl = TextEditingController(
+      text: widget.initialFileName != null
+          ? Formatters.sanitizeFileName(widget.initialFileName!)
+          : '',
+    );
+
+    if (widget.initialFileName != null || widget.initialMimeType != null) {
+      _category = FileCategory.detect(
+        fileName: widget.initialFileName,
+        mimeType: widget.initialMimeType,
+      );
+    }
 
     if (widget.initialUrl != null && widget.initialUrl!.trim().isNotEmpty) {
+      if (widget.initialTotalBytes != null && widget.initialTotalBytes! > 0) {
+        _probeResult = UrlProbeResult(
+          resolvedUrl: widget.initialUrl!.trim(),
+          fileName: _nameCtrl.text.isNotEmpty
+              ? _nameCtrl.text
+              : Formatters.sanitizeFileName(
+                  Uri.tryParse(widget.initialUrl!)?.pathSegments.lastOrNull ??
+                      'download.bin',
+                ),
+          totalBytes: widget.initialTotalBytes!,
+          supportsRange: true,
+          mimeType: widget.initialMimeType,
+          category: _category,
+        );
+      }
       _triggerProbe(widget.initialUrl!);
     }
   }
@@ -102,14 +154,39 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
     setState(() => _isProbing = true);
 
     try {
-      final result = await ref
-          .read(urlProbeServiceProvider)
-          .probeUrl(url, cancelToken: token);
+      final probeService = ref.read(urlProbeServiceProvider);
+      final resolvedLanding = await probeService.resolveLandingPage(
+        url,
+        customHeaders: _resolvedHeaders,
+        cancelToken: token,
+      );
+      final result = await probeService.probeUrl(
+        resolvedLanding.url,
+        customHeaders: resolvedLanding.extraHeaders,
+        cancelToken: token,
+      );
       if (!mounted || token.isCancelled) return;
       setState(() {
-        _probeResult = result;
-        _nameCtrl.text = result.fileName;
-        _category = result.category;
+        _resolvedHeaders = resolvedLanding.extraHeaders;
+        _probeResult = UrlProbeResult(
+          resolvedUrl: result.resolvedUrl,
+          fileName: _nameCtrl.text.trim().isNotEmpty
+              ? _nameCtrl.text.trim()
+              : result.fileName,
+          totalBytes: result.totalBytes > 0
+              ? result.totalBytes
+              : (widget.initialTotalBytes ?? 0),
+          supportsRange: result.supportsRange,
+          mimeType: result.mimeType ?? widget.initialMimeType,
+          category: result.category,
+        );
+        if (_nameCtrl.text.trim().isEmpty) {
+          _nameCtrl.text = result.fileName;
+        }
+        _category = FileCategory.detect(
+          fileName: _nameCtrl.text.trim(),
+          mimeType: _probeResult!.mimeType,
+        );
         _isProbing = false;
       });
     } catch (_) {
@@ -163,7 +240,7 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
 
     final detectedCategory = FileCategory.detect(
       fileName: fileName,
-      mimeType: _probeResult?.mimeType,
+      mimeType: _probeResult?.mimeType ?? widget.initialMimeType,
     );
     final supportsRange = _probeResult?.supportsRange ??
         (detectedCategory != FileCategory.audio);
@@ -172,14 +249,26 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
           url: _probeResult?.resolvedUrl ?? rawUrl,
           fileName: fileName,
           saveDirectory: _saveDir,
-          totalBytes: _probeResult?.totalBytes ?? 0,
+          totalBytes: _probeResult?.totalBytes ?? (widget.initialTotalBytes ?? 0),
           supportsRange: supportsRange,
           chunksCount: supportsRange ? _chunks : 1,
           category: detectedCategory,
+          headers: _resolvedHeaders,
         );
 
     if (!mounted) return;
+    ref.read(activeTabIndexProvider.notifier).state = 0;
     Navigator.of(context).pop();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          supportsRange
+              ? 'بدأ تحميل "$fileName" عبر $_chunks أجزاء متزامنة'
+              : 'بدأ تحميل "$fileName"',
+        ),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
   }
 
   @override
@@ -220,14 +309,16 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'إضافة تحميل جديد',
+                        widget.initialHeaders != null
+                            ? 'تحميل ملف من المتصفح'
+                            : 'إضافة تحميل جديد',
                         style: theme.textTheme.titleLarge?.copyWith(
                           fontWeight: FontWeight.w800,
                           fontSize: 19,
                         ),
                       ),
                       Text(
-                        'رابط ملف مباشر أو فيديو من يوتيوب وتيك توك وفيسبوك وإنستغرام',
+                        'رابط مباشر أو ميديا فاير أو يوتيوب وتيك توك وفيسبوك وإنستغرام',
                         style: theme.textTheme.labelSmall?.copyWith(
                           color: theme.colorScheme.onSurfaceVariant,
                         ),
@@ -310,7 +401,7 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
                       ),
                       SizedBox(width: 12),
                       Text(
-                        'جاري اكتشاف اسم الملف وحجمه تلقائياً...',
+                        'جاري اكتشاف اسم الملف وحجمه ودعم تقسيم السرعة...',
                         style: TextStyle(fontWeight: FontWeight.w600),
                       ),
                     ],
@@ -324,8 +415,8 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
                         .withValues(alpha: 0.4),
                     borderRadius: BorderRadius.circular(16),
                     border: Border.all(
-                      color:
-                          theme.colorScheme.outlineVariant.withValues(alpha: 0.35),
+                      color: theme.colorScheme.outlineVariant
+                          .withValues(alpha: 0.35),
                     ),
                   ),
                   child: Row(
@@ -354,7 +445,7 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
                             const SizedBox(height: 3),
                             Text(
                               _probeResult!.supportsRange
-                                  ? 'يدعم التقسيم المتعدد السريع (HTTP Range ✓)'
+                                  ? 'يدعم تسريع وتقسيم الأجزاء الحقيقي (HTTP Range ✓)'
                                   : 'تحميل مباشر مستقر (Single-thread)',
                               style: theme.textTheme.labelSmall?.copyWith(
                                 color: _probeResult!.supportsRange
@@ -401,7 +492,7 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
                         ),
                         const SizedBox(width: 6),
                         Text(
-                          'تقسيم التحميل: $_chunks أجزاء متوازية',
+                          'تقسيم السرعة: $_chunks أجزاء متوازية',
                           style: theme.textTheme.bodySmall?.copyWith(
                             fontWeight: FontWeight.w800,
                           ),

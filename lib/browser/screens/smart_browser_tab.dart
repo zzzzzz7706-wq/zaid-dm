@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../extractor/models/extracted_media.dart';
 import '../../extractor/widgets/quality_picker_sheet.dart';
 import '../../presentation/providers/app_providers.dart';
+import '../../presentation/widgets/add_download_sheet.dart';
 import '../ad_blocker_rules.dart';
 import '../media_sniffer_service.dart';
 import '../models/sniffed_media.dart';
@@ -48,7 +49,7 @@ class _SmartBrowserTabState extends ConsumerState<SmartBrowserTab>
       duration: const Duration(milliseconds: 950),
     )..repeat(reverse: true);
 
-    _pulseScale = Tween<double>(begin: 1.0, end: 1.10).animate(
+    _pulseScale = Tween<double>(begin: 1.0, end: 1.09).animate(
       CurvedAnimation(parent: _pulseController, curve: Curves.easeInOut),
     );
   }
@@ -78,15 +79,39 @@ class _SmartBrowserTabState extends ConsumerState<SmartBrowserTab>
     _webController?.loadUrl(urlRequest: URLRequest(url: WebUri(target)));
   }
 
-  void _recordCandidateUrl(String candidateUrl, {String? customTitle}) {
-    if (_sniffedMap.containsKey(candidateUrl)) return;
+  Future<String> _getCookieHeaderForUrl(String url) async {
+    try {
+      final cookies =
+          await CookieManager.instance().getCookies(url: WebUri(url));
+      if (cookies.isEmpty) return '';
+      return cookies.map((c) => '${c.name}=${c.value}').join('; ');
+    } catch (_) {
+      return '';
+    }
+  }
+
+  Future<void> _recordCandidateUrl(
+    String candidateUrl, {
+    String? customTitle,
+    String? suggestedFileName,
+    String? mimeType,
+    int knownSizeBytes = 0,
+    bool forceAccept = false,
+  }) async {
+    if (!forceAccept && _sniffedMap.containsKey(candidateUrl)) return;
 
     final sniffer = ref.read(mediaSnifferServiceProvider);
+    final cookieHeader = await _getCookieHeaderForUrl(candidateUrl);
     final detected = sniffer.inspectUrl(
       url: candidateUrl,
       pageTitle: customTitle?.isNotEmpty == true ? customTitle! : _currentTitle,
       referer: _currentUrl,
       userAgent: _browserUserAgent,
+      cookieHeader: cookieHeader,
+      suggestedFileName: suggestedFileName,
+      mimeType: mimeType,
+      knownSizeBytes: knownSizeBytes,
+      forceAccept: forceAccept,
     );
 
     if (detected != null && mounted) {
@@ -100,6 +125,106 @@ class _SmartBrowserTabState extends ConsumerState<SmartBrowserTab>
           });
         }
       });
+    }
+  }
+
+  /// Triggered immediately when user clicks Download on MediaFire, Google Drive, APK sites, etc.
+  Future<void> _handleBrowserDownloadRequest({
+    required String url,
+    String? suggestedFilename,
+    String? contentDisposition,
+    String? mimeType,
+    int contentLength = 0,
+    String? userAgent,
+  }) async {
+    final cookieHeader = await _getCookieHeaderForUrl(url);
+    final derivedName = _parseSuggestedFileName(
+      suggestedFilename: suggestedFilename,
+      contentDisposition: contentDisposition,
+      url: url,
+    );
+
+    await _recordCandidateUrl(
+      url,
+      suggestedFileName: derivedName,
+      mimeType: mimeType,
+      knownSizeBytes: contentLength > 0 ? contentLength : 0,
+      forceAccept: true,
+    );
+
+    if (!mounted) return;
+
+    final headers = <String, String>{
+      'User-Agent': (userAgent != null && userAgent.isNotEmpty)
+          ? userAgent
+          : _browserUserAgent,
+      'Accept': '*/*',
+      if (_currentUrl.startsWith('http')) 'Referer': _currentUrl,
+      if (cookieHeader.isNotEmpty) 'Cookie': cookieHeader,
+    };
+
+    await AddDownloadSheet.show(
+      context,
+      initialUrl: url,
+      initialFileName: derivedName,
+      initialTotalBytes: contentLength > 0 ? contentLength : null,
+      initialMimeType: mimeType,
+      initialHeaders: headers,
+    );
+  }
+
+  String? _parseSuggestedFileName({
+    String? suggestedFilename,
+    String? contentDisposition,
+    required String url,
+  }) {
+    if (suggestedFilename != null && suggestedFilename.trim().isNotEmpty) {
+      return suggestedFilename.trim();
+    }
+    if (contentDisposition != null && contentDisposition.isNotEmpty) {
+      final utf8Match = RegExp(
+        r"filename\*=UTF-8''([^;\s]+)",
+        caseSensitive: false,
+      ).firstMatch(contentDisposition);
+      if (utf8Match != null) return Uri.decodeFull(utf8Match.group(1)!);
+
+      final quotedMatch = RegExp(
+        r'filename="([^"]+)"',
+        caseSensitive: false,
+      ).firstMatch(contentDisposition);
+      if (quotedMatch != null) return quotedMatch.group(1);
+
+      final plainMatch = RegExp(
+        r'filename=([^;\s]+)',
+        caseSensitive: false,
+      ).firstMatch(contentDisposition);
+      if (plainMatch != null) return plainMatch.group(1);
+    }
+    final uri = Uri.tryParse(url);
+    if (uri != null && uri.pathSegments.isNotEmpty) {
+      final last = Uri.decodeComponent(uri.pathSegments.last);
+      if (last.contains('.')) return last;
+    }
+    return null;
+  }
+
+  Future<void> _forceRescanCurrentPage() async {
+    if (_webController == null) return;
+    await _webController!.evaluateJavascript(
+      source: MediaSnifferService.domMediaObserverScript,
+    );
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            _sniffedMap.isEmpty
+                ? 'تم فحص الصفحة — شغّل الفيديو أو اضغط زر التحميل لالتقاط الرابط فوراً'
+                : 'تم التقاط ${_sniffedMap.length} ملف/وسائط في الصفحة',
+          ),
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 2),
+        ),
+      );
     }
   }
 
@@ -142,7 +267,6 @@ class _SmartBrowserTabState extends ConsumerState<SmartBrowserTab>
     final theme = Theme.of(context);
     final settings = ref.watch(settingsProvider);
 
-    // Listen to external requests to open a link in Smart Browser
     ref.listen<String?>(browserTargetUrlProvider, (prev, next) {
       if (next != null && next.isNotEmpty) {
         _navigateToInput(next);
@@ -169,10 +293,15 @@ class _SmartBrowserTabState extends ConsumerState<SmartBrowserTab>
               ),
               initialSettings: InAppWebViewSettings(
                 javaScriptEnabled: true,
+                domStorageEnabled: true,
                 mediaPlaybackRequiresUserGesture: false,
                 allowsInlineMediaPlayback: true,
+                useOnDownloadStart: true,
+                useShouldOverrideUrlLoading: true,
                 useShouldInterceptRequest: true,
                 useOnLoadResource: true,
+                supportMultipleWindows: false,
+                javaScriptCanOpenWindowsAutomatically: true,
                 userAgent: _browserUserAgent,
                 contentBlockers: settings.adBlockEnabled
                     ? AdBlockerRules.buildContentBlockers()
@@ -192,6 +321,28 @@ class _SmartBrowserTabState extends ConsumerState<SmartBrowserTab>
                     }
                   },
                 );
+              },
+              onDownloadStartRequest: (controller, downloadRequest) async {
+                final url = downloadRequest.url.toString();
+                await _handleBrowserDownloadRequest(
+                  url: url,
+                  suggestedFilename: downloadRequest.suggestedFilename,
+                  contentDisposition: downloadRequest.contentDisposition,
+                  mimeType: downloadRequest.mimeType,
+                  contentLength: downloadRequest.contentLength,
+                  userAgent: downloadRequest.userAgent,
+                );
+              },
+              shouldOverrideUrlLoading: (controller, navigationAction) async {
+                final targetUrl = navigationAction.request.url?.toString() ?? '';
+                if (targetUrl.isEmpty) return NavigationActionPolicy.ALLOW;
+
+                final sniffer = ref.read(mediaSnifferServiceProvider);
+                if (sniffer.isDirectDownloadNavigation(targetUrl)) {
+                  await _handleBrowserDownloadRequest(url: targetUrl);
+                  return NavigationActionPolicy.CANCEL;
+                }
+                return NavigationActionPolicy.ALLOW;
               },
               onLoadStart: (controller, url) {
                 final urlStr = url?.toString() ?? '';
@@ -272,7 +423,7 @@ class _SmartBrowserTabState extends ConsumerState<SmartBrowserTab>
                 icon: const Icon(Icons.downloading_rounded),
                 label: Text(
                   detectedCount > 0
-                      ? 'تحميل الفيديو ($detectedCount)'
+                      ? 'تحميل الملتقط ($detectedCount)'
                       : 'اختيار الجودة',
                   style: const TextStyle(fontWeight: FontWeight.w800),
                 ),
@@ -291,8 +442,8 @@ class _SmartBrowserTabState extends ConsumerState<SmartBrowserTab>
           children: [
             ListTile(
               leading: const Icon(Icons.high_quality_rounded),
-              title: const Text('استخراج الجودات الذكي (360p / 720p / 1080p / صوت)'),
-              subtitle: const Text('جلب جميع الجودات المتاحة بدون علامة مائية'),
+              title: const Text('استخراج الجودات الذكي (فيديو + صوت / صوت فقط)'),
+              subtitle: const Text('جلب جميع الجودات المتاحة والأحجام الحقيقية'),
               onTap: () {
                 Navigator.pop(ctx);
                 QualityPickerSheet.show(context, _currentUrl);
@@ -300,8 +451,8 @@ class _SmartBrowserTabState extends ConsumerState<SmartBrowserTab>
             ),
             ListTile(
               leading: const Icon(Icons.radar_rounded),
-              title: Text('الروابط الملتقطة مباشرة (${_sniffedMap.length})'),
-              subtitle: const Text('عرض ملفات الفيديو والصوت المكتشفة في الشبكة'),
+              title: Text('الملفات والروابط الملتقطة (${_sniffedMap.length})'),
+              subtitle: const Text('عرض كل الملفات والفيديوهات المكتشفة في الصفحة'),
               onTap: () {
                 Navigator.pop(ctx);
                 _openSniffedSheet();
@@ -315,7 +466,7 @@ class _SmartBrowserTabState extends ConsumerState<SmartBrowserTab>
 
   Widget _buildBrowserToolbar(ThemeData theme, bool adBlockOn) {
     return Container(
-      padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
+      padding: const EdgeInsets.fromLTRB(6, 6, 6, 6),
       color: theme.scaffoldBackgroundColor,
       child: Row(
         children: [
@@ -323,13 +474,13 @@ class _SmartBrowserTabState extends ConsumerState<SmartBrowserTab>
             visualDensity: VisualDensity.compact,
             tooltip: 'رجوع',
             onPressed: _canGoBack ? () => _webController?.goBack() : null,
-            icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 18),
+            icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 17),
           ),
           IconButton(
             visualDensity: VisualDensity.compact,
             tooltip: 'تقدم',
             onPressed: _canGoForward ? () => _webController?.goForward() : null,
-            icon: const Icon(Icons.arrow_forward_ios_rounded, size: 18),
+            icon: const Icon(Icons.arrow_forward_ios_rounded, size: 17),
           ),
           Expanded(
             child: SizedBox(
@@ -340,7 +491,7 @@ class _SmartBrowserTabState extends ConsumerState<SmartBrowserTab>
                 textDirection: TextDirection.ltr,
                 style: const TextStyle(fontSize: 13.5),
                 decoration: InputDecoration(
-                  hintText: 'ابحث أو أدخل رابط موقع...',
+                  hintText: 'ابحث أو أدخل رابط موقع أو ملف...',
                   contentPadding: const EdgeInsets.symmetric(horizontal: 12),
                   prefixIcon: const Icon(Icons.lock_outline_rounded, size: 17),
                   suffixIcon: IconButton(
@@ -352,7 +503,16 @@ class _SmartBrowserTabState extends ConsumerState<SmartBrowserTab>
               ),
             ),
           ),
-          const SizedBox(width: 4),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            tooltip: 'فحص والتقاط ملفات الصفحة',
+            onPressed: _forceRescanCurrentPage,
+            icon: Icon(
+              Icons.radar_rounded,
+              color: theme.colorScheme.primary,
+              size: 21,
+            ),
+          ),
           IconButton(
             visualDensity: VisualDensity.compact,
             tooltip: adBlockOn ? 'مانع الإعلانات مفعّل' : 'مانع الإعلانات متوقف',
@@ -364,7 +524,7 @@ class _SmartBrowserTabState extends ConsumerState<SmartBrowserTab>
               color: adBlockOn
                   ? theme.colorScheme.primary
                   : theme.colorScheme.outline,
-              size: 21,
+              size: 20,
             ),
           ),
         ],
@@ -376,6 +536,7 @@ class _SmartBrowserTabState extends ConsumerState<SmartBrowserTab>
     const sites = [
       ('يوتيوب', 'https://m.youtube.com', Color(0xFFE53935)),
       ('تيك توك', 'https://www.tiktok.com', Color(0xFF00BFA5)),
+      ('ميديا فاير', 'https://www.mediafire.com', Color(0xFF0070F0)),
       ('فيسبوك', 'https://m.facebook.com', Color(0xFF1877F2)),
       ('إنستغرام', 'https://www.instagram.com', Color(0xFFD81B60)),
     ];

@@ -6,14 +6,14 @@ import '../domain/models/url_probe_result.dart';
 
 class UrlProbeService {
   static const String defaultUserAgent =
-      'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 
   final Dio _dio = Dio(
     BaseOptions(
-      connectTimeout: const Duration(seconds: 12),
-      receiveTimeout: const Duration(seconds: 12),
+      connectTimeout: const Duration(seconds: 14),
+      receiveTimeout: const Duration(seconds: 14),
       followRedirects: true,
-      maxRedirects: 6,
+      maxRedirects: 8,
       headers: const {
         'User-Agent': defaultUserAgent,
         'Accept': '*/*',
@@ -37,12 +37,75 @@ class UrlProbeService {
     return map;
   }
 
+  /// Resolves indirect file-hosting landing pages (e.g. MediaFire) into their direct CDN download URL.
+  Future<({String url, Map<String, String> extraHeaders})> resolveLandingPage(
+    String rawUrl, {
+    Map<String, String>? customHeaders,
+    CancelToken? cancelToken,
+  }) async {
+    final trimmed = rawUrl.trim();
+    final lower = trimmed.toLowerCase();
+
+    // MediaFire landing page: https://www.mediafire.com/file/<key>/<name>/file
+    if ((lower.contains('mediafire.com/file/') ||
+            lower.contains('mediafire.com/download/') ||
+            lower.contains('mediafire.com/?')) &&
+        !RegExp(r'https?://download\d*\.mediafire\.com/').hasMatch(lower)) {
+      try {
+        final resp = await _dio.get<String>(
+          trimmed,
+          cancelToken: cancelToken,
+          options: Options(
+            responseType: ResponseType.plain,
+            headers: {
+              ..._sanitizeHttpHeaders(customHeaders),
+              'Accept':
+                  'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            },
+          ),
+        );
+
+        final html = resp.data ?? '';
+        final directMatch = RegExp(
+          r'href="(https?://download\d*\.mediafire\.com/[^"]+)"',
+          caseSensitive: false,
+        ).firstMatch(html);
+
+        if (directMatch != null && directMatch.group(1) != null) {
+          final directUrl = directMatch.group(1)!.replaceAll('&amp;', '&');
+          final setCookies = resp.headers['set-cookie'] ?? const <String>[];
+          final cookieStr = setCookies
+              .map((c) => c.split(';').first.trim())
+              .where((c) => c.isNotEmpty)
+              .join('; ');
+
+          final extra = <String, String>{
+            if (customHeaders != null) ...customHeaders,
+            'Referer': trimmed,
+            if (cookieStr.isNotEmpty &&
+                !(customHeaders?.containsKey('Cookie') ?? false))
+              'Cookie': cookieStr,
+          };
+          return (url: directUrl, extraHeaders: extra);
+        }
+      } catch (_) {}
+    }
+
+    return (url: trimmed, extraHeaders: customHeaders ?? const {});
+  }
+
   Future<UrlProbeResult> probeUrl(
     String rawUrl, {
     Map<String, String>? customHeaders,
     CancelToken? cancelToken,
   }) async {
-    final trimmedUrl = rawUrl.trim();
+    final resolvedLanding = await resolveLandingPage(
+      rawUrl,
+      customHeaders: customHeaders,
+      cancelToken: cancelToken,
+    );
+
+    final trimmedUrl = resolvedLanding.url;
     String resolvedUrl = trimmedUrl;
     int totalBytes = 0;
     bool supportsRange = false;
@@ -50,7 +113,7 @@ class UrlProbeService {
     String? dispositionName;
     bool gotMetadata = false;
 
-    final baseHeaders = _sanitizeHttpHeaders(customHeaders);
+    final baseHeaders = _sanitizeHttpHeaders(resolvedLanding.extraHeaders);
 
     // Tier 1: Probe with Range: bytes=0-0
     try {
@@ -93,7 +156,7 @@ class UrlProbeService {
       gotMetadata = true;
     } catch (_) {}
 
-    // Tier 2: Fallback to HEAD request (many audio CDNs reject Range with 403/416)
+    // Tier 2: Fallback to HEAD request (many audio/file CDNs reject Range with 403/416)
     if (!gotMetadata) {
       try {
         final headResp = await _dio.head<void>(
@@ -118,7 +181,7 @@ class UrlProbeService {
       } catch (_) {}
     }
 
-    // Tier 3: Plain GET stream header peek without Range (for servers blocking both HEAD and Range)
+    // Tier 3: Plain GET stream header peek without Range
     if (!gotMetadata) {
       try {
         final getResp = await _dio.get<ResponseBody>(
@@ -234,6 +297,7 @@ class UrlProbeService {
       'application/x-rar-compressed': 'rar',
       'application/x-7z-compressed': '7z',
       'application/gzip': 'gz',
+      'application/octet-stream': 'bin',
     };
     return map[mime.toLowerCase()];
   }
