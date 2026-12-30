@@ -160,6 +160,7 @@ class _SmartBrowserTabState extends ConsumerState<SmartBrowserTab>
           : _browserUserAgent,
       'Accept': '*/*',
       if (_currentUrl.startsWith('http')) 'Referer': _currentUrl,
+      if (_currentUrl.startsWith('http')) 'X-Zaid-Source-Url': _currentUrl,
       if (cookieHeader.isNotEmpty) 'Cookie': cookieHeader,
     };
 

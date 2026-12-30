@@ -19,7 +19,7 @@ enum SocialPlatform {
     final lower = url.toLowerCase();
     if (lower.contains('youtube.com/') ||
         lower.contains('youtu.be/') ||
-        lower.contains('m.youtube.com/')) {
+        lower.contains('youtube-nocookie.com/')) {
       return SocialPlatform.youtube;
     }
     if (lower.contains('tiktok.com/')) {
@@ -27,7 +27,8 @@ enum SocialPlatform {
     }
     if (lower.contains('facebook.com/') ||
         lower.contains('fb.watch/') ||
-        lower.contains('fb.com/')) {
+        lower.contains('fb.com/') ||
+        lower.contains('fb.gg/')) {
       return SocialPlatform.facebook;
     }
     if (lower.contains('instagram.com/') || lower.contains('instagr.am/')) {

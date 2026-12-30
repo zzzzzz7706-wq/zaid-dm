@@ -82,6 +82,7 @@ class UrlProbeService {
           final extra = <String, String>{
             if (customHeaders != null) ...customHeaders,
             'Referer': trimmed,
+            'X-Zaid-Source-Url': trimmed,
             if (cookieStr.isNotEmpty &&
                 !(customHeaders?.containsKey('Cookie') ?? false))
               'Cookie': cookieStr,
@@ -115,7 +116,7 @@ class UrlProbeService {
 
     final baseHeaders = _sanitizeHttpHeaders(resolvedLanding.extraHeaders);
 
-    // Tier 1: Probe with Range: bytes=0-0
+    // Tier 1: Probe with open-ended Range: bytes=0- (accepted by servers that reject bytes=0-0)
     try {
       final response = await _dio.get<ResponseBody>(
         trimmedUrl,
@@ -124,7 +125,7 @@ class UrlProbeService {
           responseType: ResponseType.stream,
           headers: {
             ...baseHeaders,
-            'Range': 'bytes=0-0',
+            'Range': 'bytes=0-',
           },
           validateStatus: (status) => status != null && status < 400,
         ),
@@ -141,17 +142,20 @@ class UrlProbeService {
 
       final contentRange = headers.value('content-range');
       final acceptRanges = headers.value('accept-ranges')?.toLowerCase();
+      final contentLen =
+          int.tryParse(headers.value('content-length') ?? '') ?? 0;
 
       if (response.statusCode == 206 || contentRange != null) {
         supportsRange = true;
         if (contentRange != null && contentRange.contains('/')) {
           final totalPart = contentRange.split('/').last.trim();
-          totalBytes = int.tryParse(totalPart) ?? 0;
+          totalBytes = int.tryParse(totalPart) ?? contentLen;
+        } else {
+          totalBytes = contentLen;
         }
       } else {
         supportsRange = acceptRanges == 'bytes';
-        totalBytes =
-            int.tryParse(headers.value('content-length') ?? '') ?? 0;
+        totalBytes = contentLen;
       }
       gotMetadata = true;
     } catch (_) {}
@@ -222,7 +226,7 @@ class UrlProbeService {
       resolvedUrl: resolvedUrl,
       fileName: fileName,
       totalBytes: totalBytes,
-      supportsRange: supportsRange && totalBytes > 0,
+      supportsRange: supportsRange,
       mimeType: mimeType,
       category: category,
     );

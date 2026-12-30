@@ -4,6 +4,7 @@ import 'package:dio/dio.dart';
 
 import '../services/url_probe_service.dart';
 import 'models/extracted_media.dart';
+import 'youtube_extractor_service.dart';
 
 class SocialExtractorService {
   final UrlProbeService _probeService;
@@ -18,9 +19,11 @@ class SocialExtractorService {
   );
 
   static const String _desktopUA =
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
   static const String _mobileUA =
       'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
+  static const String _androidMobileUA =
+      'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
 
   SocialExtractorService({required UrlProbeService probeService})
       : _probeService = probeService;
@@ -29,16 +32,53 @@ class SocialExtractorService {
     String url,
     SocialPlatform platform,
   ) async {
+    final ExtractedMediaInfo rawInfo;
     switch (platform) {
       case SocialPlatform.tiktok:
-        return _extractTikTok(url);
+        rawInfo = await _extractTikTok(url);
+        break;
       case SocialPlatform.facebook:
-        return _extractFacebook(url);
+        rawInfo = await _extractFacebook(url);
+        break;
       case SocialPlatform.instagram:
-        return _extractInstagram(url);
+        rawInfo = await _extractInstagram(url);
+        break;
       default:
-        return _extractGenericOpenGraph(url, platform);
+        rawInfo = await _extractGenericOpenGraph(url, platform);
+        break;
     }
+
+    // Stamp original source URL & quality ID so paused downloads can refresh expired CDN tokens on resume
+    final stampedQualities = rawInfo.qualities
+        .map(
+          (q) => MediaQualityOption(
+            id: q.id,
+            label: q.label,
+            badge: q.badge,
+            formatLabel: q.formatLabel,
+            directUrl: q.directUrl,
+            extension: q.extension,
+            expectedBytes: q.expectedBytes,
+            isAudioOnly: q.isAudioOnly,
+            supportsMultiChunk: q.supportsMultiChunk,
+            headers: {
+              ...q.headers,
+              YoutubeExtractorService.metaSourceUrlKey: url.trim(),
+              YoutubeExtractorService.metaQualityIdKey: q.id,
+            },
+          ),
+        )
+        .toList(growable: false);
+
+    return ExtractedMediaInfo(
+      originalUrl: rawInfo.originalUrl,
+      platform: rawInfo.platform,
+      title: rawInfo.title,
+      author: rawInfo.author,
+      thumbnailUrl: rawInfo.thumbnailUrl,
+      duration: rawInfo.duration,
+      qualities: stampedQualities,
+    );
   }
 
   /// Bulletproof 4-Strategy TikTok Extractor (Short-link resolution -> TikWM GET/retry ->
@@ -518,55 +558,133 @@ class SocialExtractorService {
     return 'https://www.tikwm.com$raw';
   }
 
-  /// Extracts Facebook Reels / Watch videos in deduplicated HD and SD qualities.
-  Future<ExtractedMediaInfo> _extractFacebook(String url) async {
-    final resp = await _dio.get<String>(
-      url,
-      options: Options(
-        responseType: ResponseType.plain,
-        headers: const {
-          'User-Agent': _desktopUA,
-          'Accept':
-              'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'en-US,en;q=0.9,ar;q=0.8',
-        },
-      ),
+  /// Bulletproof Facebook Video & Reel Extractor:
+  /// Handles /reel/, /share/v/, /share/r/, fb.watch, /videos/, /watch/ with Sec-Fetch-*
+  /// browser navigation headers, /__rd_verify challenge cookie solver, Relay progressive_urls,
+  /// legacy playable_url/browser_native_*_url, mbasic /video_redirect/ fallback, and
+  /// non-rate-limited `facebookexternalhit/1.1` CDN download headers.
+  Future<ExtractedMediaInfo> _extractFacebook(String rawUrl) async {
+    final cookieJar = <String, String>{};
+
+    // 1. Resolve share/short links (fb.watch, /share/r/, /share/v/) while collecting cookies
+    final initialFetch = await _fetchFacebookPage(
+      rawUrl.trim(),
+      cookieJar: cookieJar,
     );
 
-    final html = resp.data ?? '';
-    final title = _extractMeta(html, 'og:title') ??
-        _extractTitleTag(html) ??
-        'Facebook_Video_${DateTime.now().millisecondsSinceEpoch}';
-    final thumb = _unescapeHtml(_extractMeta(html, 'og:image'));
+    String resolvedUrl = initialFetch.finalUrl;
+    String firstHtml = initialFetch.html;
 
-    final hdUrl = _findFirstJsonUrl(html, [
-      r'"browser_native_hd_url"\s*:\s*"([^"]+)"',
-      r'"playable_url_quality_hd"\s*:\s*"([^"]+)"',
-      r'hd_src\s*:\s*"([^"]+)"',
-      r'"hd_src_no_ratelimit"\s*:\s*"([^"]+)"',
-    ]);
+    // Check canonical / og:url if share page rendered an intermediate shell
+    final ogUrl = _unescapeHtml(_extractMeta(firstHtml, 'og:url'));
+    if (ogUrl != null &&
+        ogUrl.contains('facebook.com/') &&
+        !ogUrl.contains('/share/')) {
+      resolvedUrl = ogUrl;
+    }
 
-    final sdUrl = _findFirstJsonUrl(html, [
-      r'"browser_native_sd_url"\s*:\s*"([^"]+)"',
-      r'"playable_url"\s*:\s*"([^"]+)"',
-      r'sd_src\s*:\s*"([^"]+)"',
-      r'"sd_src_no_ratelimit"\s*:\s*"([^"]+)"',
-    ]);
+    final videoId = _extractFacebookVideoId(resolvedUrl) ??
+        _extractFacebookVideoId(rawUrl) ??
+        _extractFacebookVideoIdFromHtml(firstHtml);
 
-    final ogVideo = _unescapeHtml(
-      _extractMeta(html, 'og:video:url') ?? _extractMeta(html, 'og:video'),
-    );
+    // 2. Build prioritized candidate URLs (watch?_rdr works reliably for Reels & Videos!)
+    final candidateUrls = <String>[];
+    if (videoId != null) {
+      candidateUrls.add('https://www.facebook.com/watch/?v=$videoId&_rdr');
+    }
+    final normalizedDesktop = resolvedUrl
+        .replaceFirst('://m.facebook.com/', '://www.facebook.com/')
+        .replaceFirst('://mbasic.facebook.com/', '://www.facebook.com/');
+    if (!candidateUrls.contains(normalizedDesktop)) {
+      candidateUrls.add(normalizedDesktop);
+    }
+    if (videoId != null) {
+      candidateUrls.add('https://www.facebook.com/video/video.php?v=$videoId');
+    }
+
+    String? title;
+    String? thumb;
+    String? hdUrl;
+    String? sdUrl;
+
+    // Inspect initial HTML first if it already corresponds to the resolved URL
+    if (firstHtml.isNotEmpty) {
+      title ??= _extractFacebookTitle(firstHtml);
+      thumb ??= _extractFacebookThumb(firstHtml);
+      final parsed = _parseFacebookStreamsFromHtml(firstHtml);
+      hdUrl ??= parsed.hd;
+      sdUrl ??= parsed.sd;
+    }
+
+    for (final targetUrl in candidateUrls) {
+      if (hdUrl != null && sdUrl != null) break;
+      if (targetUrl == initialFetch.finalUrl && firstHtml.isNotEmpty) continue;
+
+      try {
+        final page = await _fetchFacebookPage(
+          targetUrl,
+          cookieJar: cookieJar,
+        );
+        if (page.html.isEmpty) continue;
+
+        title ??= _extractFacebookTitle(page.html);
+        thumb ??= _extractFacebookThumb(page.html);
+        final parsed = _parseFacebookStreamsFromHtml(page.html);
+        hdUrl ??= parsed.hd;
+        sdUrl ??= parsed.sd;
+      } catch (_) {}
+    }
+
+    // 3. Fallback to mbasic.facebook.com (/video_redirect/?src=... direct MP4 link)
+    if (hdUrl == null && sdUrl == null) {
+      final mbasicTargets = <String>[
+        if (videoId != null) 'https://mbasic.facebook.com/watch/?v=$videoId',
+        resolvedUrl
+            .replaceFirst('://www.facebook.com/', '://mbasic.facebook.com/')
+            .replaceFirst('://m.facebook.com/', '://mbasic.facebook.com/'),
+      ];
+      for (final mbUrl in mbasicTargets) {
+        try {
+          final page = await _fetchFacebookPage(
+            mbUrl,
+            cookieJar: cookieJar,
+            useMobileUA: true,
+          );
+          if (page.html.isEmpty) continue;
+          title ??= _extractFacebookTitle(page.html);
+          thumb ??= _extractFacebookThumb(page.html);
+
+          final redirMatch = RegExp(
+            r'/video_redirect/\?src=([^"&' "'" r'\s>]+)',
+          ).firstMatch(page.html);
+          if (redirMatch != null && redirMatch.group(1) != null) {
+            final rawSrc = _unescapeHtml(redirMatch.group(1)!)!;
+            final decodedSrc = Uri.decodeComponent(rawSrc);
+            if (decodedSrc.startsWith('http')) {
+              sdUrl ??= decodedSrc;
+              break;
+            }
+          }
+          final parsed = _parseFacebookStreamsFromHtml(page.html);
+          hdUrl ??= parsed.hd;
+          sdUrl ??= parsed.sd;
+          if (hdUrl != null || sdUrl != null) break;
+        } catch (_) {}
+      }
+    }
+
+    // Non-browser User-Agent avoids fbcdn.net rate-limiting & enables full HTTP 206 Range speed
+    const cdnHeaders = <String, String>{
+      'User-Agent': 'facebookexternalhit/1.1',
+      'Accept': '*/*',
+      'Accept-Encoding': 'identity',
+    };
 
     final options = <MediaQualityOption>[];
     final seenUrls = <String>{};
-    const reqHeaders = {
-      'User-Agent': _desktopUA,
-      'Accept': '*/*',
-      'Referer': 'https://www.facebook.com/',
-    };
 
     if (hdUrl != null && seenUrls.add(hdUrl)) {
-      final probe = await _safeProbeSize(hdUrl, reqHeaders);
+      final probe = await _safeProbeSize(hdUrl, cdnHeaders);
       options.add(
         MediaQualityOption(
           id: 'fb_hd',
@@ -576,59 +694,236 @@ class SocialExtractorService {
           directUrl: hdUrl,
           extension: 'mp4',
           expectedBytes: probe,
-          headers: reqHeaders,
+          supportsMultiChunk: true,
+          headers: cdnHeaders,
         ),
       );
     }
 
     if (sdUrl != null && seenUrls.add(sdUrl)) {
-      final probe = await _safeProbeSize(sdUrl, reqHeaders);
+      final probe = await _safeProbeSize(sdUrl, cdnHeaders);
       options.add(
         MediaQualityOption(
           id: 'fb_sd',
-          label: 'جودة متوسطة SD (360p/480p)',
-          badge: 'فيديو + صوت • SD',
+          label: hdUrl == null
+              ? 'جودة الفيديو المباشرة MP4'
+              : 'جودة متوسطة SD (360p/480p)',
+          badge: 'فيديو + صوت • MP4',
           formatLabel: 'MP4',
           directUrl: sdUrl,
           extension: 'mp4',
           expectedBytes: probe,
-          headers: reqHeaders,
-        ),
-      );
-    }
-
-    if (options.isEmpty &&
-        ogVideo != null &&
-        ogVideo.startsWith('http') &&
-        seenUrls.add(ogVideo)) {
-      final probe = await _safeProbeSize(ogVideo, reqHeaders);
-      options.add(
-        MediaQualityOption(
-          id: 'fb_og',
-          label: 'جودة الفيديو الأصلية',
-          badge: 'فيديو + صوت',
-          formatLabel: 'MP4',
-          directUrl: ogVideo,
-          extension: 'mp4',
-          expectedBytes: probe,
-          headers: reqHeaders,
+          supportsMultiChunk: true,
+          headers: cdnHeaders,
         ),
       );
     }
 
     if (options.isEmpty) {
       throw Exception(
-        'تعذر استخراج الرابط المباشر (قد يكون الفيديو خاصاً — جرّب فتحه في المتصفح الذكي)',
+        'تعذر استخراج فيديو فيسبوك مباشرة (قد يكون الحساب خاصاً أو يتطلب تسجيل دخول — افتحه في تبويب المتصفح الذكي لالتقاطه فوراً)',
       );
     }
 
     return ExtractedMediaInfo(
-      originalUrl: url,
+      originalUrl: rawUrl,
       platform: SocialPlatform.facebook,
-      title: _cleanSocialTitle(title),
+      title: _cleanSocialTitle(
+        title ?? 'Facebook_Video_${videoId ?? DateTime.now().millisecondsSinceEpoch}',
+      ),
       thumbnailUrl: thumb,
       qualities: options,
     );
+  }
+
+  Future<({String html, String finalUrl})> _fetchFacebookPage(
+    String targetUrl, {
+    required Map<String, String> cookieJar,
+    bool useMobileUA = false,
+  }) async {
+    Map<String, String> buildNavHeaders() {
+      final cookieHeader = cookieJar.entries
+          .map((e) => '${e.key}=${e.value}')
+          .join('; ');
+      return {
+        'User-Agent': useMobileUA ? _androidMobileUA : _desktopUA,
+        'Accept':
+            'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9,ar;q=0.8',
+        'Sec-Fetch-Dest': 'document',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Site': 'none',
+        'Sec-Fetch-User': '?1',
+        'Upgrade-Insecure-Requests': '1',
+        if (cookieHeader.isNotEmpty) 'Cookie': cookieHeader,
+      };
+    }
+
+    void absorbCookies(Headers headers) {
+      final rawCookies = headers['set-cookie'] ?? const <String>[];
+      for (final c in rawCookies) {
+        final pair = c.split(';').first.trim();
+        final eq = pair.indexOf('=');
+        if (eq > 0) {
+          cookieJar[pair.substring(0, eq).trim()] =
+              pair.substring(eq + 1).trim();
+        }
+      }
+    }
+
+    var resp = await _dio.get<String>(
+      targetUrl,
+      options: Options(
+        responseType: ResponseType.plain,
+        headers: buildNavHeaders(),
+        validateStatus: (s) => s != null && s < 500,
+      ),
+    );
+    absorbCookies(resp.headers);
+    var html = resp.data ?? '';
+    var finalUrl = resp.realUri.toString();
+
+    // Handle Facebook's 2025/2026 `/__rd_verify` anti-bot client challenge automatically
+    if (resp.statusCode == 403 || html.contains('/__rd_verify')) {
+      final challengeMatch = RegExp(
+        r'''fetch\s*\(\s*["'](/__rd_verify[^"']+)["']''',
+      ).firstMatch(html);
+      if (challengeMatch != null && challengeMatch.group(1) != null) {
+        final verifyUri = resp.realUri.resolve(challengeMatch.group(1)!);
+        final verifyResp = await _dio.post<String>(
+          verifyUri.toString(),
+          data: '',
+          options: Options(
+            responseType: ResponseType.plain,
+            headers: buildNavHeaders(),
+            validateStatus: (s) => s != null && s < 500,
+          ),
+        );
+        absorbCookies(verifyResp.headers);
+
+        resp = await _dio.get<String>(
+          finalUrl,
+          options: Options(
+            responseType: ResponseType.plain,
+            headers: buildNavHeaders(),
+            validateStatus: (s) => s != null && s < 500,
+          ),
+        );
+        absorbCookies(resp.headers);
+        html = resp.data ?? '';
+        finalUrl = resp.realUri.toString();
+      }
+    }
+
+    return (html: html, finalUrl: finalUrl);
+  }
+
+  String? _extractFacebookVideoId(String url) {
+    final patterns = <RegExp>[
+      RegExp(r'/(?:reel|reels)/(\d{8,25})'),
+      RegExp(r'/videos/(?:[^/]+/)?(\d{8,25})'),
+      RegExp(r'[?&](?:v|video_id|story_fbid)=(\d{8,25})'),
+      RegExp(r'/posts/(\d{8,25})'),
+    ];
+    for (final re in patterns) {
+      final m = re.firstMatch(url);
+      if (m != null && m.group(1) != null) return m.group(1);
+    }
+    return null;
+  }
+
+  String? _extractFacebookVideoIdFromHtml(String html) {
+    final m = RegExp(
+      r'"(?:video_id|videoId)"\s*:\s*"?(\d{8,25})"?',
+    ).firstMatch(html);
+    return m?.group(1);
+  }
+
+  String? _extractFacebookTitle(String html) {
+    final raw = _extractMeta(html, 'og:title') ??
+        _extractMeta(html, 'twitter:title') ??
+        _extractTitleTag(html);
+    if (raw == null) return null;
+    final cleaned = raw
+        .replaceAll(RegExp(r'\s*\|\s*Facebook\s*$', caseSensitive: false), '')
+        .trim();
+    if (cleaned.isEmpty ||
+        cleaned.toLowerCase() == 'facebook' ||
+        cleaned.toLowerCase().contains('log in')) {
+      return null;
+    }
+    return cleaned;
+  }
+
+  String? _extractFacebookThumb(String html) {
+    final raw = _unescapeHtml(
+      _extractMeta(html, 'og:image') ?? _extractMeta(html, 'twitter:image'),
+    );
+    if (raw == null || raw.contains('lookaside.fbsbx.com')) return null;
+    return raw;
+  }
+
+  ({String? hd, String? sd}) _parseFacebookStreamsFromHtml(String html) {
+    String? hd;
+    String? sd;
+
+    // 1. Modern Relay `videoDeliveryResponseResult.progressive_urls` schema
+    final progMatches = RegExp(
+      r'\{[^{}]*"progressive_url"\s*:\s*"([^"]+)"[^{}]*(?:\{[^{}]*\}[^{}]*)*\}',
+    ).allMatches(html);
+    for (final m in progMatches) {
+      final objText = m.group(0) ?? '';
+      final decodedUrl = _decodeJsonEscapedUrl(m.group(1)!);
+      if (!decodedUrl.startsWith('http') || decodedUrl.contains('.mpd')) {
+        continue;
+      }
+      final isHd = RegExp(
+        r'"quality"\s*:\s*"HD"',
+        caseSensitive: false,
+      ).hasMatch(objText);
+      if (isHd) {
+        hd ??= decodedUrl;
+      } else {
+        sd ??= decodedUrl;
+      }
+    }
+
+    // 2. Classic & Comet HD fields
+    hd ??= _findFirstJsonUrl(html, [
+      r'"browser_native_hd_url"\s*:\s*"([^"]+)"',
+      r'"playable_url_quality_hd"\s*:\s*"([^"]+)"',
+      r'"hd_src_no_ratelimit"\s*:\s*"([^"]+)"',
+      r'"?hd_src"?\s*:\s*"([^"]+)"',
+      r'"video_hd_url"\s*:\s*"([^"]+)"',
+    ]);
+
+    // 3. Classic & Comet SD fields
+    sd ??= _findFirstJsonUrl(html, [
+      r'"browser_native_sd_url"\s*:\s*"([^"]+)"',
+      r'"playable_url"\s*:\s*"([^"]+)"',
+      r'"sd_src_no_ratelimit"\s*:\s*"([^"]+)"',
+      r'"?sd_src"?\s*:\s*"([^"]+)"',
+      r'"video_sd_url"\s*:\s*"([^"]+)"',
+    ]);
+
+    // 4. OpenGraph video meta tag fallback
+    if (hd == null && sd == null) {
+      final ogVideo = _unescapeHtml(
+        _extractMeta(html, 'og:video:secure_url') ??
+            _extractMeta(html, 'og:video:url') ??
+            _extractMeta(html, 'og:video'),
+      );
+      if (ogVideo != null &&
+          ogVideo.startsWith('http') &&
+          !ogVideo.contains('facebook.com/plugins/')) {
+        sd = ogVideo;
+      }
+    }
+
+    if (hd != null && hd.contains('.mpd')) hd = null;
+    if (sd != null && sd.contains('.mpd')) sd = null;
+
+    return (hd: hd, sd: sd);
   }
 
   /// Extracts Instagram Reels & Posts direct MP4 video links.

@@ -105,11 +105,15 @@ class DownloadCard extends ConsumerWidget {
                             ),
                             if (task.status != DownloadStatus.completed)
                               Text(
-                                task.supportsRange && task.chunksCount > 1
-                                    ? '${task.chunksCount} أجزاء'
-                                    : 'مباشر',
+                                task.supportsRange
+                                    ? (task.chunksCount > 1
+                                        ? '${task.chunksCount} أجزاء • استئناف ✓'
+                                        : 'يدعم الاستئناف ✓')
+                                    : 'بث مباشر (بدون استئناف)',
                                 style: theme.textTheme.labelSmall?.copyWith(
-                                  color: theme.colorScheme.onSurfaceVariant,
+                                  color: task.supportsRange
+                                      ? theme.colorScheme.onSurfaceVariant
+                                      : Colors.orange.shade700,
                                   fontWeight: FontWeight.w600,
                                 ),
                               ),
@@ -381,7 +385,31 @@ class DownloadCard extends ConsumerWidget {
         return IconButton.filledTonal(
           visualDensity: VisualDensity.compact,
           tooltip: 'إيقاف مؤقت',
-          onPressed: () => notifier.pause(task.id),
+          onPressed: () async {
+            if (!task.supportsRange && task.downloadedBytes > 512 * 1024) {
+              final proceed = await showDialog<bool>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: const Text('تنبيه الاستئناف'),
+                  content: const Text(
+                    'خادم هذا الرابط لا يدعم الاستئناف الجزئي (HTTP Range)، وقد يضطر لإعادة التحميل من البداية عند الاستئناف. هل تريد الإيقاف المؤقت رغم ذلك؟',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx, false),
+                      child: const Text('مواصلة التحميل'),
+                    ),
+                    FilledButton(
+                      onPressed: () => Navigator.pop(ctx, true),
+                      child: const Text('إيقاف مؤقت'),
+                    ),
+                  ],
+                ),
+              );
+              if (proceed != true) return;
+            }
+            await notifier.pause(task.id);
+          },
           icon: const Icon(Icons.pause_rounded, size: 20),
         );
       case DownloadStatus.paused:

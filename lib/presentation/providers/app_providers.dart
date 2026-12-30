@@ -118,6 +118,7 @@ class DownloadsNotifier extends StateNotifier<List<DownloadTask>> {
     _engine = DownloadEngine(
       db: DatabaseHelper.instance,
       probeService: ref.read(urlProbeServiceProvider),
+      mediaExtractor: ref.read(mediaExtractorProvider),
       notificationService: ForegroundNotificationService.instance,
       onTasksUpdated: (tasks) {
         if (mounted) {
