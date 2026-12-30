@@ -168,11 +168,17 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
       if (!mounted || token.isCancelled) return;
       setState(() {
         _resolvedHeaders = resolvedLanding.extraHeaders;
+        final currentName = _nameCtrl.text.trim();
+        final shouldReplaceDummyBin = currentName.isEmpty ||
+            (currentName.toLowerCase().endsWith('.bin') &&
+                result.fileName.isNotEmpty &&
+                !result.fileName.toLowerCase().endsWith('.bin'));
+        final bestFileName =
+            shouldReplaceDummyBin ? result.fileName : currentName;
+
         _probeResult = UrlProbeResult(
           resolvedUrl: result.resolvedUrl,
-          fileName: _nameCtrl.text.trim().isNotEmpty
-              ? _nameCtrl.text.trim()
-              : result.fileName,
+          fileName: bestFileName,
           totalBytes: result.totalBytes > 0
               ? result.totalBytes
               : (widget.initialTotalBytes ?? 0),
@@ -180,7 +186,7 @@ class _AddDownloadSheetState extends ConsumerState<AddDownloadSheet> {
           mimeType: result.mimeType ?? widget.initialMimeType,
           category: result.category,
         );
-        if (_nameCtrl.text.trim().isEmpty) {
+        if (shouldReplaceDummyBin) {
           _nameCtrl.text = result.fileName;
         }
         _category = FileCategory.detect(
