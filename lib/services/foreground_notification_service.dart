@@ -223,6 +223,7 @@ class ForegroundNotificationService {
   Future<void> showDownloadCompletedNotification(
     String fileName, {
     int totalBytes = 0,
+    String? filePath,
   }) async {
     if (!Platform.isAndroid) return;
     try {
@@ -231,6 +232,7 @@ class ForegroundNotificationService {
         {
           'fileName': fileName,
           'sizeText': totalBytes > 0 ? Formatters.formatBytes(totalBytes) : '',
+          'filePath': filePath,
         },
       );
     } catch (_) {}

@@ -10,6 +10,7 @@ import '../../domain/models/file_category.dart';
 import '../../extractor/media_extractor_manager.dart';
 import '../../services/download_engine.dart';
 import '../../services/foreground_notification_service.dart';
+import '../../services/native_file_service.dart';
 import '../../services/sharing_intent_service.dart';
 import '../../services/url_probe_service.dart';
 
@@ -47,6 +48,15 @@ final selectedCategoryFilterProvider = StateProvider<FileCategory?>(
   (_) => null,
 );
 
+final deviceStorageProvider = FutureProvider<DeviceStorageInfo>((ref) async {
+  final settings = ref.watch(settingsProvider);
+  // Refresh storage metrics whenever downloads complete or are deleted
+  ref.watch(
+    downloadsProvider.select((list) => list.length),
+  );
+  return NativeFileService.getStorageInfo(settings.defaultSavePath);
+});
+
 class SettingsNotifier extends StateNotifier<AppSettings> {
   final SettingsStorage _storage;
   final void Function(AppSettings)? onChanged;
@@ -77,6 +87,24 @@ class SettingsNotifier extends StateNotifier<AppSettings> {
 
   Future<void> updateAdBlock(bool value) async {
     state = state.copyWith(adBlockEnabled: value);
+    await _storage.saveSettings(state);
+    onChanged?.call(state);
+  }
+
+  Future<void> updateClipboardMonitor(bool value) async {
+    state = state.copyWith(clipboardMonitorEnabled: value);
+    await _storage.saveSettings(state);
+    onChanged?.call(state);
+  }
+
+  Future<void> updateAutoCategorizeFolders(bool value) async {
+    state = state.copyWith(autoCategorizeFolders: value);
+    await _storage.saveSettings(state);
+    onChanged?.call(state);
+  }
+
+  Future<void> updateSpeedLimitKbps(int value) async {
+    state = state.copyWith(speedLimitKbps: value < 0 ? 0 : value);
     await _storage.saveSettings(state);
     onChanged?.call(state);
   }
@@ -163,7 +191,16 @@ class DownloadsNotifier extends StateNotifier<List<DownloadTask>> {
 
   Future<void> resume(String id) => _engine.resumeDownload(id);
 
+  Future<void> pauseAll() => _engine.pauseAll();
+
+  Future<void> resumeAll() => _engine.resumeAll();
+
   Future<void> togglePauseResumeAll() => _engine.togglePauseResumeAll();
+
+  Future<void> updateTaskUrlAndResume(String id, String newUrl) =>
+      _engine.updateTaskUrlAndResume(id, newUrl);
+
+  Future<void> clearCompletedHistory() => _engine.clearCompletedHistory();
 
   Future<void> delete(String id, {bool deleteFile = false}) =>
       _engine.deleteDownload(id, deleteFile: deleteFile);

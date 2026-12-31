@@ -13,20 +13,28 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.StatFs
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.Locale
 import kotlin.math.abs
 
 class MainActivity : FlutterActivity() {
     companion object {
         private const val MUXER_CHANNEL = "com.zaiddm.app/muxer"
         private const val NOTIF_CHANNEL = "com.zaiddm.app/notifications"
+        private const val FILES_CHANNEL = "com.zaiddm.app/files"
 
         private const val PROGRESS_CHANNEL_ID = "zaid_dm_progress_rich_v2"
         private const val COMPLETED_CHANNEL_ID = "zaid_dm_completed_v2"
@@ -88,14 +96,51 @@ class MainActivity : FlutterActivity() {
                 "showCompletedNotification" -> {
                     val fileName = call.argument<String>("fileName") ?: "ملف مكتمل"
                     val sizeText = call.argument<String>("sizeText") ?: ""
-                    showCompletedDownloadNotification(fileName, sizeText)
+                    val filePath = call.argument<String>("filePath")
+                    showCompletedDownloadNotification(fileName, sizeText, filePath)
                     result.success(true)
                 }
                 else -> result.notImplemented()
             }
         }
 
-        // 2. Native Zero-Overhead MP4 Video+Audio MediaMuxer Channel
+        // 2. File Open, APK Install, Share, MediaStore Scan, Storage Info & External URL Channel
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, FILES_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "openFile" -> {
+                        val filePath = call.argument<String>("filePath") ?: ""
+                        result.success(openDownloadedFile(filePath))
+                    }
+                    "shareFile" -> {
+                        val filePath = call.argument<String>("filePath") ?: ""
+                        result.success(shareDownloadedFile(filePath))
+                    }
+                    "scanMediaFile" -> {
+                        val filePath = call.argument<String>("filePath") ?: ""
+                        if (filePath.isNotBlank() && File(filePath).exists()) {
+                            MediaScannerConnection.scanFile(
+                                applicationContext,
+                                arrayOf(filePath),
+                                null,
+                                null
+                            )
+                        }
+                        result.success(true)
+                    }
+                    "getStorageInfo" -> {
+                        val dirPath = call.argument<String>("dirPath")
+                        result.success(queryStorageInfo(dirPath))
+                    }
+                    "openExternalUri" -> {
+                        val uriStr = call.argument<String>("uri") ?: ""
+                        result.success(launchExternalUri(uriStr))
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        // 3. Native Zero-Overhead MP4 Video+Audio MediaMuxer Channel
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MUXER_CHANNEL)
             .setMethodCallHandler { call, result ->
                 if (call.method == "muxVideoAndAudio") {
@@ -125,12 +170,100 @@ class MainActivity : FlutterActivity() {
             }
     }
 
+    private fun resolveMimeType(file: File): String {
+        val ext = file.extension.lowercase(Locale.ROOT)
+        if (ext == "apk") return "application/vnd.android.package-archive"
+        if (ext == "mp4" || ext == "m4v") return "video/mp4"
+        if (ext == "mkv") return "video/x-matroska"
+        if (ext == "webm") return "video/webm"
+        if (ext == "mp3") return "audio/mpeg"
+        if (ext == "m4a") return "audio/mp4"
+        if (ext == "aac") return "audio/aac"
+        if (ext == "pdf") return "application/pdf"
+        if (ext == "zip") return "application/zip"
+        if (ext == "rar") return "application/vnd.rar"
+        if (ext == "7z") return "application/x-7z-compressed"
+        val mapped = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+        return mapped ?: "*/*"
+    }
+
+    private fun openDownloadedFile(filePath: String): Boolean {
+        val file = File(filePath)
+        if (!file.exists()) return false
+        return try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val mime = resolveMimeType(file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                startActivity(intent)
+            } catch (_: Throwable) {
+                val fallback = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "*/*")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(Intent.createChooser(fallback, "فتح الملف بواسطة"))
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun shareDownloadedFile(filePath: String): Boolean {
+        val file = File(filePath)
+        if (!file.exists()) return false
+        return try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val mime = resolveMimeType(file)
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(shareIntent, "مشاركة ${file.name}"))
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun queryStorageInfo(dirPath: String?): Map<String, Long> {
+        return try {
+            val target = if (!dirPath.isNullOrBlank() && File(dirPath).exists()) {
+                File(dirPath)
+            } else {
+                Environment.getExternalStorageDirectory()
+            }
+            val stat = StatFs(target.absolutePath)
+            mapOf(
+                "freeBytes" to stat.availableBytes,
+                "totalBytes" to stat.totalBytes
+            )
+        } catch (_: Throwable) {
+            mapOf("freeBytes" to 0L, "totalBytes" to 0L)
+        }
+    }
+
+    private fun launchExternalUri(uriStr: String): Boolean {
+        if (uriStr.isBlank()) return false
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uriStr)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun ensureNotificationChannels() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
-        // DEFAULT importance with null sound & no vibration ensures the download arrow icon
-        // is visible in the top Android / Samsung status bar while staying 100% silent!
         val progressChannel = NotificationChannel(
             PROGRESS_CHANNEL_ID,
             "شريط تقدم التحميل (Zaid DM)",
@@ -243,18 +376,45 @@ class MainActivity : FlutterActivity() {
         nm.notify(FOREGROUND_NOTIF_ID, builder.build())
     }
 
-    private fun showCompletedDownloadNotification(fileName: String, sizeText: String) {
+    private fun showCompletedDownloadNotification(
+        fileName: String,
+        sizeText: String,
+        filePath: String?
+    ) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notifId = 2000 + (abs(fileName.hashCode()) % 5000)
 
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        var contentPendingIntent: PendingIntent? = null
+        if (!filePath.isNullOrBlank() && File(filePath).exists()) {
+            try {
+                val file = File(filePath)
+                val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+                val mime = resolveMimeType(file)
+                val viewFileIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, mime)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                contentPendingIntent = PendingIntent.getActivity(
+                    this,
+                    notifId,
+                    viewFileIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            } catch (_: Throwable) {
+            }
         }
-        val contentPendingIntent = PendingIntent.getActivity(
-            this,
-            102,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+
+        if (contentPendingIntent == null) {
+            val openAppIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            contentPendingIntent = PendingIntent.getActivity(
+                this,
+                notifId,
+                openAppIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
 
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, COMPLETED_CHANNEL_ID)
@@ -263,7 +423,11 @@ class MainActivity : FlutterActivity() {
             Notification.Builder(this)
         }
 
-        val body = if (sizeText.isNotBlank()) "$fileName • $sizeText" else fileName
+        val body = if (sizeText.isNotBlank()) {
+            "$fileName • $sizeText (اضغط لفتح الملف)"
+        } else {
+            "$fileName (اضغط لفتح الملف)"
+        }
 
         builder
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
@@ -272,7 +436,6 @@ class MainActivity : FlutterActivity() {
             .setAutoCancel(true)
             .setContentIntent(contentPendingIntent)
 
-        val notifId = 2000 + (abs(fileName.hashCode()) % 5000)
         nm.notify(notifId, builder.build())
     }
 

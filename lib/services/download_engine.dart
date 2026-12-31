@@ -20,6 +20,7 @@ import '../extractor/media_extractor_manager.dart';
 import '../extractor/models/extracted_media.dart';
 import '../extractor/youtube_extractor_service.dart';
 import 'foreground_notification_service.dart';
+import 'native_file_service.dart';
 import 'native_media_muxer.dart';
 import 'url_probe_service.dart';
 
@@ -128,6 +129,8 @@ class DownloadEngine {
   String? _tempPartsDir;
   bool _hasNetwork = true;
   bool _isOnWifi = true;
+  DateTime _speedWindowStart = DateTime.now();
+  int _speedWindowBytes = 0;
 
   DownloadEngine({
     required DatabaseHelper db,
@@ -240,6 +243,49 @@ class DownloadEngine {
   bool _isGoogleVideoUrl(String url) =>
       url.toLowerCase().contains('googlevideo.com');
 
+  String _categorySubfolderName(FileCategory category) {
+    switch (category) {
+      case FileCategory.video:
+        return 'Videos';
+      case FileCategory.audio:
+        return 'Music';
+      case FileCategory.apk:
+        return 'APKs';
+      case FileCategory.document:
+        return 'Documents';
+      case FileCategory.compressed:
+        return 'Archives';
+      case FileCategory.other:
+        return 'Others';
+    }
+  }
+
+  Future<void> _applySpeedLimitIfNeeded(
+    int bytesJustRead,
+    _ActiveRunContext runCtx,
+  ) async {
+    final limitKbps = _settings.speedLimitKbps;
+    if (limitKbps <= 0 || bytesJustRead <= 0) return;
+
+    final maxBytesPerSec = limitKbps * 1024;
+    final now = DateTime.now();
+    final elapsedMs = now.difference(_speedWindowStart).inMilliseconds;
+    if (elapsedMs >= 1000) {
+      _speedWindowStart = now;
+      _speedWindowBytes = 0;
+    }
+
+    _speedWindowBytes += bytesJustRead;
+    final expectedMs = ((_speedWindowBytes * 1000) / maxBytesPerSec).round();
+    final sleepMs = expectedMs - now.difference(_speedWindowStart).inMilliseconds;
+    if (sleepMs > 12) {
+      await _cancellableDelay(
+        Duration(milliseconds: sleepMs.clamp(12, 600)),
+        runCtx,
+      );
+    }
+  }
+
   Future<DownloadTask> enqueueDownload({
     required String url,
     required String fileName,
@@ -253,13 +299,23 @@ class DownloadEngine {
     await _notificationService.requestPermissionsIfNeeded();
 
     final sanitizedName = Formatters.sanitizeFileName(fileName);
+    final detectedCategory =
+        category ?? FileCategory.detect(fileName: sanitizedName);
+
+    var effectiveDirectory = saveDirectory.trim();
+    if (_settings.autoCategorizeFolders &&
+        effectiveDirectory == _settings.defaultSavePath.trim()) {
+      effectiveDirectory = p.join(
+        effectiveDirectory,
+        _categorySubfolderName(detectedCategory),
+      );
+    }
+
     final uniqueFileName = await _resolveUniqueFileName(
-      saveDirectory,
+      effectiveDirectory,
       sanitizedName,
     );
     final id = 'dl_${DateTime.now().microsecondsSinceEpoch}';
-    final detectedCategory =
-        category ?? FileCategory.detect(fileName: uniqueFileName);
 
     int selectedChunks = !supportsRange
         ? 1
@@ -276,7 +332,7 @@ class DownloadEngine {
       id: id,
       url: url.trim(),
       fileName: uniqueFileName,
-      saveDirectory: saveDirectory,
+      saveDirectory: effectiveDirectory,
       totalBytes: totalBytes,
       downloadedBytes: 0,
       chunksCount: selectedChunks,
@@ -365,6 +421,76 @@ class DownloadEngine {
     _scheduleQueue();
   }
 
+  /// 1DM Expired-Link Refresher: replaces the URL of an existing task while preserving
+  /// 100% of its downloaded .part files and chunk boundaries, then resumes immediately!
+  Future<void> updateTaskUrlAndResume(String id, String newUrl) async {
+    final cleanUrl = newUrl.trim();
+    if (cleanUrl.isEmpty) return;
+    final existing = _tasksMap[id];
+    if (existing == null || existing.status == DownloadStatus.completed) return;
+
+    if (_activeRuns.containsKey(id)) {
+      await pauseDownload(id);
+    }
+
+    final current = _tasksMap[id];
+    if (current == null) return;
+
+    final updatedHeaders = Map<String, String>.from(current.headers);
+    if (SocialPlatform.isSupportedSocialUrl(cleanUrl)) {
+      updatedHeaders[YoutubeExtractorService.metaSourceUrlKey] = cleanUrl;
+    }
+
+    final updated = current.copyWith(
+      url: cleanUrl,
+      headers: updatedHeaders,
+      clearError: true,
+    );
+    _tasksMap[id] = updated;
+    await _db.upsertTask(updated);
+    _emitTasks();
+    await resumeDownload(id);
+  }
+
+  Future<void> pauseAll() async {
+    for (final task in _tasksMap.values.toList()) {
+      if (task.status == DownloadStatus.downloading ||
+          task.status == DownloadStatus.queued ||
+          task.status == DownloadStatus.retrying) {
+        await pauseDownload(task.id);
+      }
+    }
+    await _syncForegroundNotification(forceImmediate: true);
+  }
+
+  Future<void> resumeAll() async {
+    final resumable = _tasksMap.values
+        .where(
+          (t) =>
+              t.status == DownloadStatus.paused ||
+              t.status == DownloadStatus.failed,
+        )
+        .toList();
+    for (final task in resumable) {
+      await resumeDownload(task.id);
+    }
+  }
+
+  Future<void> clearCompletedHistory() async {
+    final completedIds = _tasksMap.values
+        .where((t) => t.status == DownloadStatus.completed)
+        .map((t) => t.id)
+        .toList();
+    if (completedIds.isEmpty) return;
+
+    for (final id in completedIds) {
+      _tasksMap.remove(id);
+      _taskOrder.remove(id);
+      await _db.deleteTask(id);
+    }
+    _emitTasks();
+  }
+
   Future<void> togglePauseResumeAll() async {
     final hasRunning = _tasksMap.values.any(
       (t) =>
@@ -374,25 +500,9 @@ class DownloadEngine {
     );
 
     if (hasRunning) {
-      for (final task in _tasksMap.values.toList()) {
-        if (task.status == DownloadStatus.downloading ||
-            task.status == DownloadStatus.queued ||
-            task.status == DownloadStatus.retrying) {
-          await pauseDownload(task.id);
-        }
-      }
-      await _syncForegroundNotification(forceImmediate: true);
+      await pauseAll();
     } else {
-      final pausedList = _tasksMap.values
-          .where(
-            (t) =>
-                t.status == DownloadStatus.paused ||
-                t.status == DownloadStatus.failed,
-          )
-          .toList();
-      for (final task in pausedList) {
-        await resumeDownload(task.id);
-      }
+      await resumeAll();
     }
   }
 
@@ -894,8 +1004,11 @@ class DownloadEngine {
     await _db.upsertTask(completedTask);
     _emitTasks();
 
+    unawaited(NativeFileService.scanMediaFile(completedTask.filePath));
     await _notificationService.showDownloadCompletedNotification(
       completedTask.fileName,
+      totalBytes: completedTask.totalBytes,
+      filePath: completedTask.filePath,
     );
   }
 
@@ -1405,6 +1518,7 @@ class DownloadEngine {
           if (buffer.length >= _writeBufferThreshold) {
             raf.writeFromSync(buffer.takeBytes());
           }
+          await _applySpeedLimitIfNeeded(slice.length, runCtx);
 
           if (localDownloaded >= chunk.totalBytes) {
             cancelToken.cancel('chunk_done');
@@ -1635,6 +1749,7 @@ class DownloadEngine {
           if (buffer.length >= _writeBufferThreshold) {
             raf.writeFromSync(buffer.takeBytes());
           }
+          await _applySpeedLimitIfNeeded(bytes.length, runCtx);
         }
 
         if (buffer.isNotEmpty) {
@@ -1853,6 +1968,7 @@ class DownloadEngine {
             await segFile.writeAsBytes(data, flush: true);
             totalReceivedBytes += data.length;
             runCtx.bytesSinceLastTick += data.length;
+            await _applySpeedLimitIfNeeded(data.length, runCtx);
             break;
           } catch (_) {
             if (segAttempt >= 3 ||
@@ -1979,9 +2095,11 @@ class DownloadEngine {
     await _db.upsertTask(completedTask);
     _emitTasks();
 
+    unawaited(NativeFileService.scanMediaFile(completedTask.filePath));
     await _notificationService.showDownloadCompletedNotification(
       completedTask.fileName,
       totalBytes: completedTask.totalBytes,
+      filePath: completedTask.filePath,
     );
   }
 
@@ -2044,9 +2162,11 @@ class DownloadEngine {
     await _db.upsertTask(completedTask);
     _emitTasks();
 
+    unawaited(NativeFileService.scanMediaFile(completedTask.filePath));
     await _notificationService.showDownloadCompletedNotification(
       completedTask.fileName,
       totalBytes: completedTask.totalBytes,
+      filePath: completedTask.filePath,
     );
   }
 
@@ -2079,9 +2199,11 @@ class DownloadEngine {
     await _db.upsertTask(completedTask);
     _emitTasks();
 
+    unawaited(NativeFileService.scanMediaFile(completedTask.filePath));
     await _notificationService.showDownloadCompletedNotification(
       completedTask.fileName,
       totalBytes: completedTask.totalBytes,
+      filePath: completedTask.filePath,
     );
   }
 
