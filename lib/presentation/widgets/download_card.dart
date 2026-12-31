@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -47,7 +48,8 @@ class DownloadCard extends ConsumerWidget {
     if (!opened && context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('لا يوجد تطبيق مناسب على جهازك لفتح هذا النوع من الملفات'),
+          content:
+              Text('لا يوجد تطبيق مناسب على جهازك لفتح هذا النوع من الملفات'),
           behavior: SnackBarBehavior.floating,
         ),
       );
@@ -75,7 +77,6 @@ class DownloadCard extends ConsumerWidget {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
     final isCompleted = task.status == DownloadStatus.completed;
-    final pct = (task.progress * 100).clamp(0, 100).toStringAsFixed(1);
     final remainingBytes = task.totalBytes > task.downloadedBytes
         ? (task.totalBytes - task.downloadedBytes)
         : 0;
@@ -86,16 +87,16 @@ class DownloadCard extends ConsumerWidget {
         margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
         clipBehavior: Clip.antiAlias,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: BorderRadius.circular(22),
           side: BorderSide(
             color: task.status == DownloadStatus.downloading
-                ? theme.colorScheme.primary.withValues(alpha: 0.35)
+                ? theme.colorScheme.primary.withValues(alpha: 0.38)
                 : (isCompleted
-                    ? Colors.green.withValues(alpha: 0.28)
+                    ? Colors.green.withValues(alpha: 0.30)
                     : theme.colorScheme.outlineVariant.withValues(
                         alpha: isDark ? 0.25 : 0.45,
                       )),
-            width: task.status == DownloadStatus.downloading ? 1.2 : 0.9,
+            width: task.status == DownloadStatus.downloading ? 1.25 : 0.9,
           ),
         ),
         child: InkWell(
@@ -107,7 +108,7 @@ class DownloadCard extends ConsumerWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // Top Row: File Icon + Format Tag | Title & Badges | Quick Control + 1DM Menu
+                // Header Row: Category Badge | File Name & Status | Control Button & Menu
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -147,23 +148,15 @@ class DownloadCard extends ConsumerWidget {
                                   ),
                                   child: Text(
                                     task.chunks.length > 1
-                                        ? '${task.chunks.length} أجزاء ⚡'
+                                        ? '${task.chunks.length} قنوات متوازية ⚡'
                                         : (task.chunksCount > 1
-                                            ? '${task.chunksCount} أجزاء ⚡'
-                                            : 'استئناف ✓'),
+                                            ? '${task.chunksCount} قنوات متوازية ⚡'
+                                            : 'استئناف آمن ✓'),
                                     style: TextStyle(
-                                      fontSize: 10.5,
+                                      fontSize: 10.4,
                                       fontWeight: FontWeight.w800,
                                       color: theme.colorScheme.primary,
                                     ),
-                                  ),
-                                ),
-                              if (!isCompleted && !task.supportsRange)
-                                Text(
-                                  'بث مباشر',
-                                  style: theme.textTheme.labelSmall?.copyWith(
-                                    color: Colors.orange.shade700,
-                                    fontWeight: FontWeight.w700,
                                   ),
                                 ),
                             ],
@@ -177,128 +170,12 @@ class DownloadCard extends ConsumerWidget {
                   ],
                 ),
 
-                const SizedBox(height: 13),
+                const SizedBox(height: 12),
 
-                // Professional 1DM Progress Visualizer + Shimmer + Segment Map
-                _Pro1DmProgressBar(
+                // Pro Custom-Engineered 1DM Progress Cockpit (100% Lock-Step Bar + Counter!)
+                _Pro1DmProgressCockpit(
                   task: task,
-                  percentLabel: isCompleted ? '100%' : '$pct%',
-                ),
-
-                if (task.chunks.length > 1 && !isCompleted) ...[
-                  const SizedBox(height: 6),
-                  _OneDmSegmentMapStrip(chunks: task.chunks),
-                ],
-
-                const SizedBox(height: 10),
-
-                // Live Metrics Row: Size / Remaining | Speed Pill & ETA
-                Row(
-                  children: [
-                    Expanded(
-                      child: Wrap(
-                        spacing: 6,
-                        runSpacing: 3,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          Directionality(
-                            textDirection: TextDirection.ltr,
-                            child: Text(
-                              task.totalBytes > 0
-                                  ? (isCompleted
-                                      ? Formatters.formatBytes(task.totalBytes)
-                                      : '${Formatters.formatBytes(task.downloadedBytes)} / ${Formatters.formatBytes(task.totalBytes)}')
-                                  : Formatters.formatBytes(task.downloadedBytes),
-                              style: theme.textTheme.labelMedium?.copyWith(
-                                fontWeight: FontWeight.w800,
-                                color: theme.colorScheme.onSurface,
-                                fontFeatures: const [
-                                  FontFeature.tabularFigures(),
-                                ],
-                              ),
-                            ),
-                          ),
-                          if (!isCompleted && remainingBytes > 0)
-                            Text(
-                              '• متبقي ${Formatters.formatBytes(remainingBytes)}',
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                color: theme.colorScheme.onSurfaceVariant,
-                                fontWeight: FontWeight.w700,
-                                fontFeatures: const [
-                                  FontFeature.tabularFigures(),
-                                ],
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                    if (task.status == DownloadStatus.downloading) ...[
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 9,
-                          vertical: 3.5,
-                        ),
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            colors: [
-                              theme.colorScheme.primary.withValues(alpha: 0.16),
-                              theme.colorScheme.secondary
-                                  .withValues(alpha: 0.10),
-                            ],
-                          ),
-                          borderRadius: BorderRadius.circular(9),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.bolt_rounded,
-                              size: 14,
-                              color: theme.colorScheme.primary,
-                            ),
-                            const SizedBox(width: 2),
-                            Directionality(
-                              textDirection: TextDirection.ltr,
-                              child: Text(
-                                Formatters.formatSpeed(task.speedBytesPerSec),
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  fontWeight: FontWeight.w900,
-                                  color: theme.colorScheme.primary,
-                                  fontFeatures: const [
-                                    FontFeature.tabularFigures(),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (task.etaSeconds != null) ...[
-                        const SizedBox(width: 7),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 3.5,
-                          ),
-                          decoration: BoxDecoration(
-                            color: theme.colorScheme.surfaceContainerHighest
-                                .withValues(alpha: 0.6),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Text(
-                            '⏱ ${Formatters.formatEta(task.etaSeconds)}',
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                              fontWeight: FontWeight.w700,
-                              fontFeatures: const [
-                                FontFeature.tabularFigures(),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                    ],
-                  ],
+                  remainingBytes: remainingBytes,
                 ),
 
                 // Completed File Action Bar: Open / Install APK + Share
@@ -746,246 +623,395 @@ class DownloadCard extends ConsumerWidget {
   }
 }
 
-/// Flagship 1DM-style multi-layered progress bar with live glossy shimmer sweep & integrated % pill.
-class _Pro1DmProgressBar extends StatefulWidget {
+/// Custom-crafted 1DM Telemetry Cockpit:
+/// Uses a SINGLE linear TweenAnimationBuilder + monotonic high-water guard to drive BOTH
+/// the sculpted neon bar fill AND the tabular percentage badge in 100% mathematical lock-step
+/// (ZERO lag behind counter, ZERO overshoot ahead of counter, ZERO indeterminate coiling!).
+class _Pro1DmProgressCockpit extends StatefulWidget {
   final DownloadTask task;
-  final String percentLabel;
+  final int remainingBytes;
 
-  const _Pro1DmProgressBar({
+  const _Pro1DmProgressCockpit({
     required this.task,
-    required this.percentLabel,
+    required this.remainingBytes,
   });
 
   @override
-  State<_Pro1DmProgressBar> createState() => _Pro1DmProgressBarState();
+  State<_Pro1DmProgressCockpit> createState() => _Pro1DmProgressCockpitState();
 }
 
-class _Pro1DmProgressBarState extends State<_Pro1DmProgressBar>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _shimmerCtrl;
+class _Pro1DmProgressCockpitState extends State<_Pro1DmProgressCockpit> {
+  double _highWaterProgress = 0.0;
 
   @override
   void initState() {
     super.initState();
-    _shimmerCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1450),
-    );
-    _syncAnimation();
+    _highWaterProgress = widget.task.progress.clamp(0.0, 1.0);
   }
 
   @override
-  void didUpdateWidget(covariant _Pro1DmProgressBar oldWidget) {
+  void didUpdateWidget(covariant _Pro1DmProgressCockpit oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.task.status != widget.task.status) {
-      _syncAnimation();
+    if (oldWidget.task.id != widget.task.id ||
+        widget.task.downloadedBytes == 0) {
+      _highWaterProgress = widget.task.progress.clamp(0.0, 1.0);
+    } else {
+      final next = widget.task.progress.clamp(0.0, 1.0);
+      if (next > _highWaterProgress) {
+        _highWaterProgress = next;
+      }
     }
   }
 
-  void _syncAnimation() {
-    final active = widget.task.status == DownloadStatus.downloading ||
-        widget.task.status == DownloadStatus.retrying;
-    if (active && !_shimmerCtrl.isAnimating) {
-      _shimmerCtrl.repeat();
-    } else if (!active && _shimmerCtrl.isAnimating) {
-      _shimmerCtrl.stop();
-    }
-  }
-
-  @override
-  void dispose() {
-    _shimmerCtrl.dispose();
-    super.dispose();
-  }
-
-  LinearGradient _resolveGradient() {
-    switch (widget.task.status) {
+  LinearGradient _resolveBarGradient(DownloadStatus status) {
+    switch (status) {
       case DownloadStatus.completed:
         return AppTheme.completedGradient;
       case DownloadStatus.retrying:
       case DownloadStatus.waitingForWifi:
         return const LinearGradient(
-          colors: [Color(0xFFF59E0B), Color(0xFFF97316)],
+          colors: [Color(0xFFD97706), Color(0xFFF59E0B), Color(0xFFFBBF24)],
         );
       case DownloadStatus.paused:
       case DownloadStatus.queued:
         return const LinearGradient(
-          colors: [Color(0xFF64748B), Color(0xFF94A3B8)],
+          colors: [Color(0xFF475569), Color(0xFF64748B), Color(0xFF94A3B8)],
         );
       case DownloadStatus.failed:
         return const LinearGradient(
-          colors: [Color(0xFFDC2626), Color(0xFFEF4444)],
+          colors: [Color(0xFFB91C1C), Color(0xFFEF4444)],
         );
       case DownloadStatus.downloading:
       case DownloadStatus.merging:
         return const LinearGradient(
-          colors: [Color(0xFF0052FF), Color(0xFF0088FF), Color(0xFF00D4FF)],
+          colors: [Color(0xFF0047FF), Color(0xFF0088FF), Color(0xFF00E0FF)],
         );
     }
   }
 
+  Color _resolveAccentColor(ThemeData theme, DownloadStatus status) {
+    switch (status) {
+      case DownloadStatus.completed:
+        return const Color(0xFF10B981);
+      case DownloadStatus.retrying:
+      case DownloadStatus.waitingForWifi:
+        return const Color(0xFFF59E0B);
+      case DownloadStatus.failed:
+        return theme.colorScheme.error;
+      case DownloadStatus.paused:
+      case DownloadStatus.queued:
+        return const Color(0xFF64748B);
+      case DownloadStatus.downloading:
+      case DownloadStatus.merging:
+        return theme.colorScheme.primary;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final status = widget.task.status;
+    final isDark = theme.brightness == Brightness.dark;
+    final task = widget.task;
+    final status = task.status;
+    final isCompleted = status == DownloadStatus.completed;
+    final isMerging = status == DownloadStatus.merging;
+    final targetProgress =
+        isCompleted || isMerging ? 1.0 : _highWaterProgress.clamp(0.0, 1.0);
+    final accent = _resolveAccentColor(theme, status);
 
-    if (status == DownloadStatus.merging) {
-      return Row(
-        children: [
-          Expanded(
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(99),
-              child: const LinearProgressIndicator(minHeight: 12),
-            ),
-          ),
-          const SizedBox(width: 10),
-          Text(
-            'دمج...',
-            style: theme.textTheme.labelSmall?.copyWith(
-              fontWeight: FontWeight.w900,
-              color: theme.colorScheme.primary,
-            ),
-          ),
-        ],
-      );
-    }
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      decoration: BoxDecoration(
+        color: isDark
+            ? const Color(0xFF0E151F).withValues(alpha: 0.72)
+            : const Color(0xFFF2F6FC),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: accent.withValues(alpha: isDark ? 0.24 : 0.18),
+          width: 0.9,
+        ),
+      ),
+      child: TweenAnimationBuilder<double>(
+        key: ValueKey<String>(task.id),
+        tween: Tween<double>(end: targetProgress),
+        duration: const Duration(milliseconds: 230),
+        curve: Curves.linear,
+        builder: (context, animProg, _) {
+          final syncedPct = isCompleted
+              ? '100%'
+              : (task.totalBytes <= 0 && status == DownloadStatus.downloading
+                  ? 'مباشر'
+                  : '${(animProg * 100).clamp(0.0, 100.0).toStringAsFixed(1)}%');
 
-    final clamped = widget.task.progress.clamp(0.0, 1.0);
-    final isUnknownSizeDownloading =
-        status == DownloadStatus.downloading && widget.task.totalBytes <= 0;
+          // Synchronize displayed downloaded bytes with animProg when actively downloading so numbers & bar match 1:1
+          final syncedBytes = (task.totalBytes > 0 && !isCompleted)
+              ? (task.totalBytes * animProg).round().clamp(
+                    0,
+                    task.totalBytes,
+                  )
+              : task.downloadedBytes;
 
-    return Row(
-      children: [
-        Expanded(
-          child: Container(
-            height: 12,
-            decoration: BoxDecoration(
-              color: theme.colorScheme.surfaceContainerHighest
-                  .withValues(alpha: 0.65),
-              borderRadius: BorderRadius.circular(99),
-              border: Border.all(
-                color:
-                    theme.colorScheme.outlineVariant.withValues(alpha: 0.30),
-                width: 0.7,
-              ),
-            ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(99),
-              child: isUnknownSizeDownloading
-                  ? const LinearProgressIndicator(minHeight: 12)
-                  : LayoutBuilder(
-                      builder: (context, constraints) {
-                        final fillWidth = constraints.maxWidth * clamped;
-                        return Stack(
-                          alignment: AlignmentDirectional.centerStart,
-                          children: [
-                            AnimatedContainer(
-                              duration: const Duration(milliseconds: 260),
-                              curve: Curves.easeOutCubic,
-                              width: fillWidth,
-                              height: 12,
-                              decoration: BoxDecoration(
-                                gradient: _resolveGradient(),
-                                borderRadius: BorderRadius.circular(99),
-                              ),
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Top Telemetry Row: Downloaded / Total + Speed & ETA + Exact Synchronized % Pill
+              Row(
+                children: [
+                  Expanded(
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 2,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Directionality(
+                          textDirection: TextDirection.ltr,
+                          child: Text(
+                            task.totalBytes > 0
+                                ? (isCompleted
+                                    ? Formatters.formatBytes(task.totalBytes)
+                                    : '${Formatters.formatBytes(math.max(syncedBytes, task.downloadedBytes))} / ${Formatters.formatBytes(task.totalBytes)}')
+                                : Formatters.formatBytes(task.downloadedBytes),
+                            style: theme.textTheme.labelMedium?.copyWith(
+                              fontWeight: FontWeight.w800,
+                              fontSize: 12,
+                              color: theme.colorScheme.onSurface,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
                             ),
-                            if (status == DownloadStatus.downloading &&
-                                fillWidth > 18)
-                              AnimatedBuilder(
-                                animation: _shimmerCtrl,
-                                builder: (context, _) {
-                                  final sweepOffset =
-                                      (_shimmerCtrl.value * (fillWidth + 70)) -
-                                          50;
-                                  return PositionedDirectional(
-                                    start: sweepOffset,
-                                    child: IgnorePointer(
-                                      child: Container(
-                                        width: 48,
-                                        height: 12,
-                                        decoration: BoxDecoration(
-                                          gradient: LinearGradient(
-                                            colors: [
-                                              Colors.white
-                                                  .withValues(alpha: 0.0),
-                                              Colors.white
-                                                  .withValues(alpha: 0.42),
-                                              Colors.white
-                                                  .withValues(alpha: 0.0),
-                                            ],
-                                          ),
-                                        ),
+                          ),
+                        ),
+                        if (!isCompleted && widget.remainingBytes > 0)
+                          Text(
+                            '• متبقي ${Formatters.formatBytes(widget.remainingBytes)}',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              fontSize: 10.8,
+                              color: theme.colorScheme.onSurfaceVariant,
+                              fontWeight: FontWeight.w700,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (status == DownloadStatus.downloading &&
+                      task.speedBytesPerSec > 0) ...[
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: accent.withValues(alpha: 0.13),
+                        borderRadius: BorderRadius.circular(7),
+                      ),
+                      child: Directionality(
+                        textDirection: TextDirection.ltr,
+                        child: Text(
+                          '⚡ ${Formatters.formatSpeed(task.speedBytesPerSec)}',
+                          style: TextStyle(
+                            fontSize: 10.8,
+                            fontWeight: FontWeight.w900,
+                            color: accent,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  // Synchronized Percentage Badge (driven by the EXACT same animProg!)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2.5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: accent.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Directionality(
+                      textDirection: TextDirection.ltr,
+                      child: Text(
+                        isMerging ? 'دمج...' : syncedPct,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w900,
+                          color: accent,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+
+              const SizedBox(height: 8),
+
+              // Sculpted Neon Dual-Layer Progress Bar (Strictly Clipped, Zero Overshoot, Zero Coiling!)
+              Container(
+                height: 13,
+                decoration: BoxDecoration(
+                  color: isDark
+                      ? const Color(0xFF1E293B)
+                      : const Color(0xFFDCE5F2),
+                  borderRadius: BorderRadius.circular(99),
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(99),
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final effectiveFraction = (task.totalBytes <= 0 &&
+                              status == DownloadStatus.downloading)
+                          ? 0.35
+                          : animProg.clamp(0.0, 1.0);
+                      final exactWidth =
+                          constraints.maxWidth * effectiveFraction;
+
+                      return Align(
+                        alignment: AlignmentDirectional.centerStart,
+                        child: SizedBox(
+                          width: exactWidth,
+                          height: 13,
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: _resolveBarGradient(status),
+                              borderRadius: BorderRadius.circular(99),
+                              boxShadow: status == DownloadStatus.downloading
+                                  ? [
+                                      BoxShadow(
+                                        color: accent.withValues(alpha: 0.45),
+                                        blurRadius: 8,
+                                      ),
+                                    ]
+                                  : null,
+                            ),
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                // Top glass specular sheen (strictly contained inside exactWidth)
+                                Align(
+                                  alignment: Alignment.topCenter,
+                                  child: Container(
+                                    height: 4.5,
+                                    decoration: BoxDecoration(
+                                      gradient: LinearGradient(
+                                        begin: Alignment.topCenter,
+                                        end: Alignment.bottomCenter,
+                                        colors: [
+                                          Colors.white.withValues(alpha: 0.34),
+                                          Colors.white.withValues(alpha: 0.0),
+                                        ],
                                       ),
                                     ),
-                                  );
-                                },
-                              ),
-                          ],
-                        );
-                      },
-                    ),
-            ),
-          ),
-        ),
-        const SizedBox(width: 10),
-        SizedBox(
-          width: 46,
-          child: Directionality(
-            textDirection: TextDirection.ltr,
-            child: Text(
-              isUnknownSizeDownloading ? 'LIVE' : widget.percentLabel,
-              textAlign: TextAlign.end,
-              style: theme.textTheme.labelMedium?.copyWith(
-                fontWeight: FontWeight.w900,
-                fontSize: 12.2,
-                color: status == DownloadStatus.completed
-                    ? Colors.green.shade600
-                    : (status == DownloadStatus.failed
-                        ? theme.colorScheme.error
-                        : theme.colorScheme.primary),
-                fontFeatures: const [FontFeature.tabularFigures()],
+                                  ),
+                                ),
+                                // Leading-edge crisp laser tip indicator at the exact progress point
+                                if (!isCompleted && exactWidth >= 10)
+                                  Align(
+                                    alignment: AlignmentDirectional.centerEnd,
+                                    child: Container(
+                                      width: 6,
+                                      height: 13,
+                                      decoration: BoxDecoration(
+                                        color:
+                                            Colors.white.withValues(alpha: 0.7),
+                                        borderRadius: BorderRadius.circular(99),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
               ),
-            ),
-          ),
-        ),
-      ],
+
+              // Stable Equal-Slot 1DM Parallel Channels LED Bar + ETA footer
+              if (!isCompleted &&
+                  (task.chunks.length > 1 || task.etaSeconds != null)) ...[
+                const SizedBox(height: 7),
+                Row(
+                  children: [
+                    if (task.chunks.length > 1)
+                      Expanded(
+                        child: _Stable1DmChannelCells(
+                          chunks: task.chunks,
+                          accent: accent,
+                        ),
+                      )
+                    else
+                      const Spacer(),
+                    if (status == DownloadStatus.downloading &&
+                        task.etaSeconds != null) ...[
+                      const SizedBox(width: 8),
+                      Text(
+                        'الوقت المتبقي: ${Formatters.formatEta(task.etaSeconds)}',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w800,
+                          color: theme.colorScheme.onSurfaceVariant,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ],
+            ],
+          );
+        },
+      ),
     );
   }
 }
 
-/// Authentic 1DM Multi-Thread Segment Visualizer: shows live fill of every parallel range segment!
-class _OneDmSegmentMapStrip extends StatelessWidget {
+/// Fixed equal-width 1DM channel cells: never jumps or shifts layout when work-stealing splits ranges!
+class _Stable1DmChannelCells extends StatelessWidget {
   final List<DownloadChunk> chunks;
+  final Color accent;
 
-  const _OneDmSegmentMapStrip({required this.chunks});
+  const _Stable1DmChannelCells({
+    required this.chunks,
+    required this.accent,
+  });
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Container(
-      height: 5,
-      padding: const EdgeInsets.all(0.6),
-      decoration: BoxDecoration(
-        color:
-            theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
-        borderRadius: BorderRadius.circular(4),
-      ),
+    // Cap visual LED cells to 16 fixed equal-width slots for crisp, rock-steady 1DM telemetry
+    final displayChunks =
+        chunks.length <= 16 ? chunks : chunks.sublist(0, 16);
+
+    return SizedBox(
+      height: 4.5,
       child: Row(
-        children: chunks.map((chunk) {
-          final weight = (chunk.totalBytes ~/ 1024).clamp(1, 100000);
+        children: displayChunks.map((chunk) {
           return Expanded(
-            flex: weight,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 0.7),
+            child: Container(
+              margin: const EdgeInsets.symmetric(horizontal: 1),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHighest
+                    .withValues(alpha: 0.55),
+                borderRadius: BorderRadius.circular(3),
+              ),
               child: ClipRRect(
-                borderRadius: BorderRadius.circular(2),
-                child: FractionallySizedBox(
+                borderRadius: BorderRadius.circular(3),
+                child: Align(
                   alignment: AlignmentDirectional.centerStart,
-                  widthFactor: chunk.progress.clamp(0.0, 1.0),
-                  child: Container(
-                    color: chunk.isCompleted
-                        ? const Color(0xFF10B981)
-                        : theme.colorScheme.secondary,
+                  child: FractionallySizedBox(
+                    widthFactor: chunk.progress.clamp(0.0, 1.0),
+                    heightFactor: 1.0,
+                    child: ColoredBox(
+                      color: chunk.isCompleted
+                          ? const Color(0xFF10B981)
+                          : accent.withValues(alpha: 0.85),
+                    ),
                   ),
                 ),
               ),

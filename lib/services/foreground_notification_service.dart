@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
@@ -41,6 +42,7 @@ class ForegroundNotificationService {
   void Function()? onTogglePauseAllPressed;
   bool _initialized = false;
   DateTime _lastNativeUpdate = DateTime.fromMillisecondsSinceEpoch(0);
+  int _highWaterPermille = 0;
 
   Future<void> initialize() async {
     if (_initialized) return;
@@ -52,9 +54,9 @@ class ForegroundNotificationService {
           channelId: 'zaid_dm_progress_rich_v2',
           channelName: 'شريط تقدم التحميل (Zaid DM)',
           channelDescription:
-              'يعرض شريط التقدم والسرعة والحجم والوقت المتبقي في شريط الحالة',
-          channelImportance: NotificationChannelImportance.DEFAULT,
-          priority: NotificationPriority.DEFAULT,
+              'يعرض شريط التقدم المخصص والسرعة والحجم والوقت المتبقي في شريط الحالة',
+          channelImportance: NotificationChannelImportance.LOW,
+          priority: NotificationPriority.LOW,
           onlyAlertOnce: true,
         ),
         iosNotificationOptions: const IOSNotificationOptions(
@@ -62,7 +64,8 @@ class ForegroundNotificationService {
           playSound: false,
         ),
         foregroundTaskOptions: ForegroundTaskOptions(
-          eventAction: ForegroundTaskEventAction.repeat(5000),
+          // Use nothing() so FlutterForegroundTask never overwrites our custom RemoteViews notification!
+          eventAction: ForegroundTaskEventAction.nothing(),
           autoRunOnBoot: false,
           allowWakeLock: true,
           allowWifiLock: true,
@@ -109,6 +112,7 @@ class ForegroundNotificationService {
     if (!Platform.isAndroid) return;
 
     if (activeCount <= 0 && !isPausedState) {
+      _highWaterPermille = 0;
       if (await FlutterForegroundTask.isRunningService) {
         await FlutterForegroundTask.stopService();
       }
@@ -120,69 +124,74 @@ class ForegroundNotificationService {
       return;
     }
 
-    // Throttle progress-bar notification updates to ~750ms so Android SystemUI never drops updates
     final now = DateTime.now();
     if (!forceImmediate &&
         !isPausedState &&
-        now.difference(_lastNativeUpdate).inMilliseconds < 750) {
+        now.difference(_lastNativeUpdate).inMilliseconds < 600) {
       return;
     }
     _lastNativeUpdate = now;
 
-    final clampedProgress = overallProgress.clamp(0.0, 1.0);
-    final permille = (clampedProgress * 1000).round().clamp(0, 1000);
-    final pct = (clampedProgress * 100).toStringAsFixed(1);
+    if (downloadedBytes <= 0) {
+      _highWaterPermille = 0;
+    }
+
+    final rawPermille =
+        (overallProgress.clamp(0.0, 1.0) * 1000).round().clamp(0, 1000);
+    final permille = activeCount == 1
+        ? math.max(_highWaterPermille, rawPermille)
+        : rawPermille;
+    if (activeCount == 1) {
+      _highWaterPermille = permille;
+    }
+
+    final pct = (permille / 10.0).toStringAsFixed(1);
     final speedStr = Formatters.formatSpeed(totalSpeedBytesPerSec);
     final downloadedStr = Formatters.formatBytes(downloadedBytes);
     final totalStr =
-        totalBytes > 0 ? Formatters.formatBytes(totalBytes) : 'غير محدد';
+        totalBytes > 0 ? Formatters.formatBytes(totalBytes) : '';
     final remainingBytes =
         totalBytes > downloadedBytes ? (totalBytes - downloadedBytes) : 0;
     final remainingSizeStr =
         remainingBytes > 0 ? Formatters.formatBytes(remainingBytes) : '';
     final etaStr = etaSeconds != null ? Formatters.formatEta(etaSeconds) : '';
 
-    final displayTitle = isPausedState
-        ? 'التحميل متوقف مؤقتاً${primaryFileName != null ? " • $primaryFileName" : ""}'
-        : (activeCount == 1 && primaryFileName != null
-            ? primaryFileName
-            : (primaryFileName != null
-                ? '$primaryFileName (+${activeCount - 1} ملفات)'
-                : 'جاري تحميل $activeCount ملفات'));
+    final displayTitle = (activeCount == 1 && primaryFileName != null)
+        ? primaryFileName
+        : (primaryFileName != null
+            ? '$primaryFileName (+${activeCount - 1})'
+            : 'جاري تحميل $activeCount ملفات');
 
-    final String subText;
-    final String compactLine;
-    final String expandedText;
+    final String percentText;
+    final String metaLine;
+    final String speedBadge;
 
     if (isPausedState) {
-      subText = '$pct% • متوقف';
-      compactLine = totalBytes > 0
-          ? '$downloadedStr / $totalStr • اضغط استئناف للمتابعة'
-          : '$downloadedStr • اضغط استئناف للمتابعة';
-      expandedText = compactLine;
+      percentText = totalBytes > 0 ? '$pct%' : 'متوقف';
+      metaLine = totalBytes > 0
+          ? '$downloadedStr / $totalStr • متوقف مؤقتاً'
+          : '$downloadedStr • متوقف مؤقتاً';
+      speedBadge = 'متوقف';
     } else if (isMerging) {
-      subText = 'جاري الدمج...';
-      compactLine = 'جاري دمج الأجزاء وحفظ الملف النهائي...';
-      expandedText = compactLine;
+      percentText = '100%';
+      metaLine = 'جاري دمج الأجزاء وحفظ الملف...';
+      speedBadge = 'دمج ⚡';
     } else if (isRetrying) {
-      subText = '$pct% • إعادة اتصال تلقائي';
-      compactLine =
-          'جاري إعادة الاتصال والاستئناف تلقائياً... ($downloadedStr / $totalStr)';
-      expandedText = compactLine;
+      // Keep exact determinate progress steady — NEVER switch to coiling indeterminate bar!
+      percentText = totalBytes > 0 ? '$pct%' : 'اتصال...';
+      metaLine = totalBytes > 0
+          ? '$downloadedStr / $totalStr • إعادة اتصال تلقائي'
+          : 'جاري إعادة الاتصال تلقائياً...';
+      speedBadge = 'استئناف...';
     } else {
-      subText = totalBytes > 0 ? '$pct% • $speedStr' : speedStr;
-      final remParts = <String>[
-        if (remainingSizeStr.isNotEmpty) 'المتبقي $remainingSizeStr',
+      percentText = totalBytes > 0 ? '$pct%' : 'مباشر';
+      final parts = <String>[
+        totalBytes > 0 ? '$downloadedStr / $totalStr' : downloadedStr,
+        if (remainingSizeStr.isNotEmpty) 'متبقي $remainingSizeStr',
         if (etaStr.isNotEmpty) etaStr,
       ];
-      final remSummary = remParts.join(' • ');
-      compactLine = remSummary.isNotEmpty
-          ? '$speedStr • $remSummary'
-          : '$speedStr • $downloadedStr / $totalStr';
-      expandedText = totalBytes > 0
-          ? 'المحمّل: $downloadedStr من $totalStr ($pct%)\n'
-              'السرعة: $speedStr${remSummary.isNotEmpty ? " • $remSummary" : ""}'
-          : 'المحمّل: $downloadedStr • السرعة: $speedStr';
+      metaLine = parts.join(' • ');
+      speedBadge = '⚡ $speedStr';
     }
 
     final buttonText = isPausedState ? 'استئناف' : 'إيقاف مؤقت';
@@ -192,27 +201,27 @@ class ForegroundNotificationService {
       await FlutterForegroundTask.startService(
         serviceId: 1024,
         notificationTitle: displayTitle,
-        notificationText: compactLine,
-        notificationButtons: [
-          NotificationButton(id: actionTogglePause, text: buttonText),
-        ],
+        notificationText: metaLine,
         callback: startDownloadForegroundCallback,
       );
     } else if (isPausedState && await FlutterForegroundTask.isRunningService) {
       await FlutterForegroundTask.stopService();
     }
 
-    // Post rich native Android Notification.Builder with horizontal progress bar onto ID 1024
+    // Only use indeterminate animation when totalBytes is completely unknown (0) and actively streaming
+    final useIndeterminate =
+        !isPausedState && !isRetrying && !isMerging && totalBytes <= 0;
+
     try {
       await _nativeNotifChannel.invokeMethod<bool>(
         'updateProgressNotification',
         {
           'title': displayTitle,
-          'subText': subText,
-          'compactLine': compactLine,
-          'expandedText': expandedText,
-          'progressPermille': permille,
-          'indeterminate': isMerging || isRetrying || (totalBytes <= 0 && !isPausedState),
+          'percentText': percentText,
+          'metaLine': metaLine,
+          'speedText': speedBadge,
+          'progressPermille': isMerging ? 1000 : permille,
+          'indeterminate': useIndeterminate,
           'isPaused': isPausedState,
           'buttonText': buttonText,
         },
@@ -226,6 +235,7 @@ class ForegroundNotificationService {
     String? filePath,
   }) async {
     if (!Platform.isAndroid) return;
+    _highWaterPermille = 0;
     try {
       await _nativeNotifChannel.invokeMethod<bool>(
         'showCompletedNotification',
@@ -240,6 +250,7 @@ class ForegroundNotificationService {
 
   Future<void> stopForegroundService() async {
     if (!Platform.isAndroid) return;
+    _highWaterPermille = 0;
     if (await FlutterForegroundTask.isRunningService) {
       await FlutterForegroundTask.stopService();
     }

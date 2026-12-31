@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -5,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/utils/formatters.dart';
 import '../../presentation/providers/app_providers.dart';
 import '../models/extracted_media.dart';
+import '../youtube_extractor_service.dart';
 
 class QualityPickerSheet extends ConsumerStatefulWidget {
   final String initialUrl;
@@ -29,6 +32,12 @@ class _QualityPickerSheetState extends ConsumerState<QualityPickerSheet> {
   String? _error;
   ExtractedMediaInfo? _mediaInfo;
   MediaQualityOption? _selectedQuality;
+
+  // Instant 0ms / ~250ms progressive preview while full stream manifest resolves
+  String? _instantThumbUrl;
+  String? _instantTitle;
+  String? _instantAuthor;
+
   late int _chunksCount;
   late String _saveDir;
 
@@ -38,19 +47,58 @@ class _QualityPickerSheetState extends ConsumerState<QualityPickerSheet> {
     final settings = ref.read(settingsProvider);
     _chunksCount = settings.defaultChunks;
     _saveDir = settings.defaultSavePath;
-    _extractInfo();
+
+    // 0ms synchronous cache hit check!
+    final extractor = ref.read(mediaExtractorProvider);
+    final cached = extractor.getCached(widget.initialUrl);
+    if (cached != null && cached.qualities.isNotEmpty) {
+      _mediaInfo = cached;
+      _selectedQuality = cached.videoQualities.isNotEmpty
+          ? cached.videoQualities.first
+          : cached.qualities.first;
+      _loading = false;
+    } else {
+      _initInstantPreview();
+      _extractInfo(forceRefresh: false);
+    }
   }
 
-  Future<void> _extractInfo() async {
+  void _initInstantPreview() {
+    final platform = SocialPlatform.detect(widget.initialUrl);
+    if (platform == SocialPlatform.youtube) {
+      final ytId = YoutubeExtractorService.parseYoutubeId(widget.initialUrl);
+      if (ytId != null && ytId.isNotEmpty) {
+        _instantThumbUrl = 'https://i.ytimg.com/vi/$ytId/hqdefault.jpg';
+        unawaited(
+          ref
+              .read(mediaExtractorProvider)
+              .youtubeExtractor
+              .fetchQuickOembed(ytId)
+              .then((meta) {
+            if (!mounted || _mediaInfo != null) return;
+            if (meta.title != null || meta.author != null) {
+              setState(() {
+                _instantTitle = meta.title;
+                _instantAuthor = meta.author;
+              });
+            }
+          }),
+        );
+      }
+    }
+  }
+
+  Future<void> _extractInfo({bool forceRefresh = false}) async {
     setState(() {
       _loading = true;
       _error = null;
     });
 
     try {
-      final info = await ref
-          .read(mediaExtractorProvider)
-          .extractMedia(widget.initialUrl);
+      final info = await ref.read(mediaExtractorProvider).extractMedia(
+            widget.initialUrl,
+            forceRefresh: forceRefresh,
+          );
       if (!mounted) return;
       setState(() {
         _mediaInfo = info;
@@ -175,29 +223,30 @@ class _QualityPickerSheetState extends ConsumerState<QualityPickerSheet> {
                   IconButton.filledTonal(
                     visualDensity: VisualDensity.compact,
                     tooltip: 'إعادة الفحص',
-                    onPressed: _loading ? null : _extractInfo,
+                    onPressed:
+                        _loading ? null : () => _extractInfo(forceRefresh: true),
                     icon: const Icon(Icons.refresh_rounded, size: 20),
                   ),
                 ],
               ),
-              const SizedBox(height: 16),
-              if (_loading)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 40),
-                  child: Column(
-                    children: [
-                      const CircularProgressIndicator(),
-                      const SizedBox(height: 16),
-                      Text(
-                        'جاري فحص الجودات والأحجام الحقيقية...',
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
+              const SizedBox(height: 14),
+              if (_loading) ...[
+                if (_instantThumbUrl != null || _instantTitle != null) ...[
+                  _buildMediaHeaderCard(
+                    theme,
+                    ExtractedMediaInfo(
+                      originalUrl: widget.initialUrl,
+                      platform: platform,
+                      title: _instantTitle ?? 'جاري جلب تفاصيل المقطع...',
+                      author: _instantAuthor,
+                      thumbnailUrl: _instantThumbUrl,
+                      qualities: const [],
+                    ),
                   ),
-                )
-              else if (_error != null)
+                  const SizedBox(height: 14),
+                ],
+                _buildFastLoadingSkeleton(theme),
+              ] else if (_error != null)
                 Container(
                   padding: const EdgeInsets.all(18),
                   decoration: BoxDecoration(
@@ -298,6 +347,50 @@ class _QualityPickerSheetState extends ConsumerState<QualityPickerSheet> {
     );
   }
 
+  Widget _buildFastLoadingSkeleton(ThemeData theme) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
+      decoration: BoxDecoration(
+        color:
+            theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.28),
+        borderRadius: BorderRadius.circular(18),
+      ),
+      child: Column(
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2.3),
+              ),
+              const SizedBox(width: 11),
+              Text(
+                'جاري التقاط الجودات السريعة...',
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          ...List.generate(3, (idx) {
+            return Container(
+              height: 46,
+              margin: EdgeInsets.only(bottom: idx == 2 ? 0 : 8),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHighest
+                    .withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(14),
+              ),
+            );
+          }),
+        ],
+      ),
+    );
+  }
+
   Widget _buildSectionTitle(
     ThemeData theme, {
     required IconData icon,
@@ -347,7 +440,7 @@ class _QualityPickerSheetState extends ConsumerState<QualityPickerSheet> {
         borderRadius: BorderRadius.circular(16),
         onTap: () => setState(() => _selectedQuality = q),
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
+          duration: const Duration(milliseconds: 160),
           padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(16),

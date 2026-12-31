@@ -81,23 +81,22 @@ class SocialExtractorService {
     );
   }
 
-  /// Bulletproof 4-Strategy TikTok Extractor (Short-link resolution -> TikWM GET/retry ->
+  /// Bulletproof 4-Strategy TikTok Extractor (Direct TikWM fast path -> Short-link resolution ->
   /// Direct TikTok Web Hydration with captured tt_chain_token cookies -> Embed v2 API -> OpenGraph).
   Future<ExtractedMediaInfo> _extractTikTok(String rawUrl) async {
+    // Strategy 1: TikWM API directly on rawUrl (natively resolves vm.tiktok.com/vt.tiktok.com in 1 hop!)
+    final tikwmResult = await _tryTikwmExtraction(rawUrl.trim());
+    if (tikwmResult != null) return tikwmResult;
+
     final canonicalUrl = await _resolveRedirectUrl(rawUrl);
     final videoId = _extractTikTokVideoId(canonicalUrl) ??
         _extractTikTokVideoId(rawUrl);
 
-    // Strategy 1: TikWM API (GET with hd=1, automatic retry on 1 req/sec rate limit)
-    final tikwmResult = await _tryTikwmExtraction(canonicalUrl);
-    if (tikwmResult != null) return tikwmResult;
-
     // Strategy 2: Direct TikTok Web Hydration (__UNIVERSAL_DATA_FOR_REHYDRATION__ / SIGI_STATE)
-    // Captures session cookies (tt_chain_token / ttwid) required by TikTok CDN to prevent 403!
     final webHydrationResult = await _tryTikTokWebHydration(canonicalUrl);
     if (webHydrationResult != null) return webHydrationResult;
 
-    // Strategy 3: TikTok Embed v2 Endpoint (works even when main page triggers challenge)
+    // Strategy 3: TikTok Embed v2 Endpoint
     if (videoId != null) {
       final embedResult = await _tryTikTokEmbed(canonicalUrl, videoId);
       if (embedResult != null) return embedResult;
@@ -123,7 +122,6 @@ class SocialExtractorService {
       await resp.data?.stream.listen((_) {}).cancel();
       final resolved = resp.realUri.toString();
       if (resolved.startsWith('http')) {
-        // Strip noisy tracking params while keeping canonical path
         final uri = Uri.tryParse(resolved);
         if (uri != null && uri.host.contains('tiktok.com')) {
           return '${uri.scheme}://${uri.host}${uri.path}';
@@ -147,6 +145,8 @@ class SocialExtractorService {
           queryParameters: {'url': url, 'hd': 1},
           options: Options(
             responseType: ResponseType.json,
+            sendTimeout: const Duration(seconds: 7),
+            receiveTimeout: const Duration(seconds: 8),
             headers: const {
               'User-Agent': _desktopUA,
               'Accept': 'application/json, text/plain, */*',
@@ -162,8 +162,7 @@ class SocialExtractorService {
 
         final code = rawBody['code'];
         if (code == -1 && attempt == 0) {
-          // TikWM free tier 1 req/sec rate limit — brief backoff and retry
-          await Future<void>.delayed(const Duration(milliseconds: 1250));
+          await Future<void>.delayed(const Duration(milliseconds: 1100));
           continue;
         }
 
@@ -186,14 +185,31 @@ class SocialExtractorService {
           int hdSize = (data['hd_size'] as num?)?.toInt() ?? 0;
           int sdSize = (data['size'] as num?)?.toInt() ?? 0;
 
+          // Probe any missing sizes concurrently in parallel (<2.7s max total instead of sequential 40s!)
+          final hdFuture = (hdPlay != null && hdPlay.isNotEmpty && hdSize <= 0)
+              ? _safeProbeSize(hdPlay, _headersForTikTokCdn(hdPlay))
+              : Future.value(hdSize);
+          final sdFuture = (sdPlay != null && sdPlay.isNotEmpty && sdSize <= 0)
+              ? _safeProbeSize(sdPlay, _headersForTikTokCdn(sdPlay))
+              : Future.value(sdSize);
+          final audioFuture = (musicUrl != null && musicUrl.isNotEmpty)
+              ? _safeProbeAudio(musicUrl, _headersForTikTokCdn(musicUrl))
+              : Future.value((bytes: 0, ext: 'mp3', format: 'MP3'));
+
+          final results = await Future.wait<Object>([
+            hdFuture,
+            sdFuture,
+            audioFuture,
+          ]);
+          hdSize = results[0] as int;
+          sdSize = results[1] as int;
+          final audioProbe =
+              results[2] as ({int bytes, String ext, String format});
+
           final options = <MediaQualityOption>[];
           final seenUrls = <String>{};
 
           if (hdPlay != null && hdPlay.isNotEmpty && seenUrls.add(hdPlay)) {
-            final headers = _headersForTikTokCdn(hdPlay);
-            if (hdSize <= 0) {
-              hdSize = await _safeProbeSize(hdPlay, headers);
-            }
             options.add(
               MediaQualityOption(
                 id: 'tt_hd_nowm',
@@ -203,7 +219,7 @@ class SocialExtractorService {
                 directUrl: hdPlay,
                 extension: 'mp4',
                 expectedBytes: hdSize,
-                headers: headers,
+                headers: _headersForTikTokCdn(hdPlay),
               ),
             );
           }
@@ -212,10 +228,6 @@ class SocialExtractorService {
               sdPlay.isNotEmpty &&
               seenUrls.add(sdPlay) &&
               (sdSize == 0 || sdSize != hdSize)) {
-            final headers = _headersForTikTokCdn(sdPlay);
-            if (sdSize <= 0) {
-              sdSize = await _safeProbeSize(sdPlay, headers);
-            }
             options.add(
               MediaQualityOption(
                 id: 'tt_sd_nowm',
@@ -225,7 +237,7 @@ class SocialExtractorService {
                 directUrl: sdPlay,
                 extension: 'mp4',
                 expectedBytes: sdSize,
-                headers: headers,
+                headers: _headersForTikTokCdn(sdPlay),
               ),
             );
           }
@@ -254,8 +266,6 @@ class SocialExtractorService {
           if (musicUrl != null &&
               musicUrl.isNotEmpty &&
               seenUrls.add(musicUrl)) {
-            final headers = _headersForTikTokCdn(musicUrl);
-            final audioProbe = await _safeProbeAudio(musicUrl, headers);
             options.add(
               MediaQualityOption(
                 id: 'tt_audio_mp3',
@@ -267,7 +277,7 @@ class SocialExtractorService {
                 expectedBytes: audioProbe.bytes,
                 isAudioOnly: true,
                 supportsMultiChunk: false,
-                headers: headers,
+                headers: _headersForTikTokCdn(musicUrl),
               ),
             );
           }
@@ -565,17 +575,23 @@ class SocialExtractorService {
   /// non-rate-limited `facebookexternalhit/1.1` CDN download headers.
   Future<ExtractedMediaInfo> _extractFacebook(String rawUrl) async {
     final cookieJar = <String, String>{};
+    final trimmedRaw = rawUrl.trim();
+    final directIdFromRaw = _extractFacebookVideoId(trimmedRaw);
 
-    // 1. Resolve share/short links (fb.watch, /share/r/, /share/v/) while collecting cookies
+    // Fast path: if numeric ID is ALREADY in URL (/reel/<id>, /videos/<id>, /watch/?v=<id>),
+    // jump straight to watch?_rdr on the VERY FIRST request instead of wasting a round-trip!
+    final firstTargetUrl = directIdFromRaw != null
+        ? 'https://www.facebook.com/watch/?v=$directIdFromRaw&_rdr'
+        : trimmedRaw;
+
     final initialFetch = await _fetchFacebookPage(
-      rawUrl.trim(),
+      firstTargetUrl,
       cookieJar: cookieJar,
     );
 
     String resolvedUrl = initialFetch.finalUrl;
     String firstHtml = initialFetch.html;
 
-    // Check canonical / og:url if share page rendered an intermediate shell
     final ogUrl = _unescapeHtml(_extractMeta(firstHtml, 'og:url'));
     if (ogUrl != null &&
         ogUrl.contains('facebook.com/') &&
@@ -583,19 +599,20 @@ class SocialExtractorService {
       resolvedUrl = ogUrl;
     }
 
-    final videoId = _extractFacebookVideoId(resolvedUrl) ??
-        _extractFacebookVideoId(rawUrl) ??
+    final videoId = directIdFromRaw ??
+        _extractFacebookVideoId(resolvedUrl) ??
         _extractFacebookVideoIdFromHtml(firstHtml);
 
-    // 2. Build prioritized candidate URLs (watch?_rdr works reliably for Reels & Videos!)
     final candidateUrls = <String>[];
     if (videoId != null) {
-      candidateUrls.add('https://www.facebook.com/watch/?v=$videoId&_rdr');
+      final watchRdr = 'https://www.facebook.com/watch/?v=$videoId&_rdr';
+      if (watchRdr != firstTargetUrl) candidateUrls.add(watchRdr);
     }
     final normalizedDesktop = resolvedUrl
         .replaceFirst('://m.facebook.com/', '://www.facebook.com/')
         .replaceFirst('://mbasic.facebook.com/', '://www.facebook.com/');
-    if (!candidateUrls.contains(normalizedDesktop)) {
+    if (!candidateUrls.contains(normalizedDesktop) &&
+        normalizedDesktop != firstTargetUrl) {
       candidateUrls.add(normalizedDesktop);
     }
     if (videoId != null) {
@@ -607,7 +624,6 @@ class SocialExtractorService {
     String? hdUrl;
     String? sdUrl;
 
-    // Inspect initial HTML first if it already corresponds to the resolved URL
     if (firstHtml.isNotEmpty) {
       title ??= _extractFacebookTitle(firstHtml);
       thumb ??= _extractFacebookThumb(firstHtml);
@@ -673,18 +689,24 @@ class SocialExtractorService {
       }
     }
 
-    // Non-browser User-Agent avoids fbcdn.net rate-limiting & enables full HTTP 206 Range speed
     const cdnHeaders = <String, String>{
       'User-Agent': 'facebookexternalhit/1.1',
       'Accept': '*/*',
       'Accept-Encoding': 'identity',
     };
 
+    // Probe HD & SD file sizes concurrently in parallel (<2.7s max total)
+    final probePair = await Future.wait<int>([
+      hdUrl != null ? _safeProbeSize(hdUrl, cdnHeaders) : Future.value(0),
+      (sdUrl != null && sdUrl != hdUrl)
+          ? _safeProbeSize(sdUrl, cdnHeaders)
+          : Future.value(0),
+    ]);
+
     final options = <MediaQualityOption>[];
     final seenUrls = <String>{};
 
     if (hdUrl != null && seenUrls.add(hdUrl)) {
-      final probe = await _safeProbeSize(hdUrl, cdnHeaders);
       options.add(
         MediaQualityOption(
           id: 'fb_hd',
@@ -693,7 +715,7 @@ class SocialExtractorService {
           formatLabel: 'MP4',
           directUrl: hdUrl,
           extension: 'mp4',
-          expectedBytes: probe,
+          expectedBytes: probePair[0],
           supportsMultiChunk: true,
           headers: cdnHeaders,
         ),
@@ -701,7 +723,6 @@ class SocialExtractorService {
     }
 
     if (sdUrl != null && seenUrls.add(sdUrl)) {
-      final probe = await _safeProbeSize(sdUrl, cdnHeaders);
       options.add(
         MediaQualityOption(
           id: 'fb_sd',
@@ -712,7 +733,7 @@ class SocialExtractorService {
           formatLabel: 'MP4',
           directUrl: sdUrl,
           extension: 'mp4',
-          expectedBytes: probe,
+          expectedBytes: probePair[1],
           supportsMultiChunk: true,
           headers: cdnHeaders,
         ),
@@ -729,7 +750,8 @@ class SocialExtractorService {
       originalUrl: rawUrl,
       platform: SocialPlatform.facebook,
       title: _cleanSocialTitle(
-        title ?? 'Facebook_Video_${videoId ?? DateTime.now().millisecondsSinceEpoch}',
+        title ??
+            'Facebook_Video_${videoId ?? DateTime.now().millisecondsSinceEpoch}',
       ),
       thumbnailUrl: thumb,
       qualities: options,
@@ -1073,7 +1095,8 @@ class SocialExtractorService {
 
   Future<int> _safeProbeSize(String url, Map<String, String> headers) async {
     try {
-      final res = await _probeService.probeUrl(url, customHeaders: headers);
+      final res =
+          await _probeService.fastProbeSize(url, customHeaders: headers);
       return res.totalBytes;
     } catch (_) {
       return 0;
@@ -1085,7 +1108,8 @@ class SocialExtractorService {
     Map<String, String> headers,
   ) async {
     try {
-      final res = await _probeService.probeUrl(url, customHeaders: headers);
+      final res =
+          await _probeService.fastProbeSize(url, customHeaders: headers);
       final mime = (res.mimeType ?? '').toLowerCase();
       if (mime.contains('mp4') || mime.contains('m4a') || url.contains('.m4a')) {
         return (bytes: res.totalBytes, ext: 'm4a', format: 'M4A');

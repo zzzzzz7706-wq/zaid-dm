@@ -21,6 +21,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
 import android.webkit.MimeTypeMap
+import android.widget.RemoteViews
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -68,9 +69,9 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "updateProgressNotification" -> {
                     val title = call.argument<String>("title") ?: "Zaid DM"
-                    val subText = call.argument<String>("subText") ?: ""
-                    val compactLine = call.argument<String>("compactLine") ?: ""
-                    val expandedText = call.argument<String>("expandedText") ?: compactLine
+                    val percentText = call.argument<String>("percentText") ?: "0.0%"
+                    val metaLine = call.argument<String>("metaLine") ?: ""
+                    val speedText = call.argument<String>("speedText") ?: ""
                     val permille = call.argument<Int>("progressPermille") ?: 0
                     val indeterminate = call.argument<Boolean>("indeterminate") ?: false
                     val isPaused = call.argument<Boolean>("isPaused") ?: false
@@ -78,9 +79,9 @@ class MainActivity : FlutterActivity() {
 
                     showOrUpdateProgressNotification(
                         title = title,
-                        subText = subText,
-                        compactLine = compactLine,
-                        expandedText = expandedText,
+                        percentText = percentText,
+                        metaLine = metaLine,
+                        speedText = speedText,
                         progressPermille = permille,
                         indeterminate = indeterminate,
                         isPaused = isPaused,
@@ -267,9 +268,9 @@ class MainActivity : FlutterActivity() {
         val progressChannel = NotificationChannel(
             PROGRESS_CHANNEL_ID,
             "شريط تقدم التحميل (Zaid DM)",
-            NotificationManager.IMPORTANCE_DEFAULT
+            NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "يعرض شريط التقدم والسرعة والحجم والوقت المتبقي في شريط الحالة"
+            description = "يعرض شريط التقدم المخصص والسرعة والحجم والوقت المتبقي في شريط الحالة"
             setSound(null, null)
             enableVibration(false)
             setShowBadge(false)
@@ -300,9 +301,9 @@ class MainActivity : FlutterActivity() {
 
     private fun showOrUpdateProgressNotification(
         title: String,
-        subText: String,
-        compactLine: String,
-        expandedText: String,
+        percentText: String,
+        metaLine: String,
+        speedText: String,
         progressPermille: Int,
         indeterminate: Boolean,
         isPaused: Boolean,
@@ -340,7 +341,7 @@ class MainActivity : FlutterActivity() {
         val smallIcon = if (isPaused) {
             android.R.drawable.ic_media_pause
         } else {
-            android.R.drawable.stat_sys_download
+            R.drawable.ic_stat_zaid_bolt
         }
 
         val actionIconRes = if (isPaused) {
@@ -355,13 +356,27 @@ class MainActivity : FlutterActivity() {
             togglePendingIntent
         ).build()
 
+        // Explicit reference ensures R8 resource shrinker keeps custom progress drawable
+        val keepDrawableRef = R.drawable.notif_progress_bar
+        val safePermille = if (keepDrawableRef != 0) progressPermille.coerceIn(0, 1000) else 0
+
+        val customView = RemoteViews(packageName, R.layout.notif_download_progress).apply {
+            setTextViewText(R.id.notif_title, title)
+            setTextViewText(R.id.notif_percent, percentText)
+            setTextViewText(R.id.notif_meta, metaLine)
+            setTextViewText(R.id.notif_speed, speedText)
+            setProgressBar(R.id.notif_progress, 1000, safePermille, indeterminate)
+        }
+
         builder
             .setSmallIcon(smallIcon)
+            .setColor(0xFF0066FF.toInt())
             .setContentTitle(title)
-            .setContentText(compactLine)
-            .setSubText(subText)
-            .setStyle(Notification.BigTextStyle().bigText(expandedText))
-            .setProgress(1000, progressPermille.coerceIn(0, 1000), indeterminate)
+            .setContentText("$percentText • $metaLine")
+            .setSubText(speedText)
+            .setCustomContentView(customView)
+            .setCustomBigContentView(customView)
+            .setStyle(Notification.DecoratedCustomViewStyle())
             .setOngoing(!isPaused)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)

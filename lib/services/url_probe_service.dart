@@ -95,6 +95,69 @@ class UrlProbeService {
     return (url: trimmed, extraHeaders: customHeaders ?? const {});
   }
 
+  /// Ultra-fast (<2.6s max) lightweight size & mime peek used by social media quality sheets
+  /// so quality lists appear immediately without waiting through multi-tier 14s timeouts.
+  Future<({int totalBytes, String? mimeType})> fastProbeSize(
+    String rawUrl, {
+    Map<String, String>? customHeaders,
+  }) async {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return (totalBytes: 0, mimeType: null);
+    final baseHeaders = _sanitizeHttpHeaders(customHeaders);
+
+    try {
+      final headResp = await _dio
+          .head<void>(
+            trimmed,
+            options: Options(
+              headers: baseHeaders,
+              sendTimeout: const Duration(milliseconds: 2400),
+              receiveTimeout: const Duration(milliseconds: 2600),
+              validateStatus: (s) => s != null && s < 400,
+            ),
+          )
+          .timeout(const Duration(milliseconds: 2700));
+      final len =
+          int.tryParse(headResp.headers.value('content-length') ?? '') ?? 0;
+      final mime =
+          headResp.headers.value('content-type')?.split(';').first.trim();
+      if (len > 0) {
+        return (totalBytes: len, mimeType: mime);
+      }
+    } catch (_) {}
+
+    try {
+      final rangeResp = await _dio
+          .get<ResponseBody>(
+            trimmed,
+            options: Options(
+              responseType: ResponseType.stream,
+              sendTimeout: const Duration(milliseconds: 2400),
+              receiveTimeout: const Duration(milliseconds: 2600),
+              headers: {
+                ...baseHeaders,
+                'Range': 'bytes=0-0',
+              },
+              validateStatus: (s) => s != null && s < 400,
+            ),
+          )
+          .timeout(const Duration(milliseconds: 2700));
+      await rangeResp.data?.stream.listen((_) {}).cancel();
+      final contentRange = rangeResp.headers.value('content-range');
+      final mime =
+          rangeResp.headers.value('content-type')?.split(';').first.trim();
+      if (contentRange != null && contentRange.contains('/')) {
+        final total = int.tryParse(contentRange.split('/').last.trim()) ?? 0;
+        if (total > 0) return (totalBytes: total, mimeType: mime);
+      }
+      final len =
+          int.tryParse(rangeResp.headers.value('content-length') ?? '') ?? 0;
+      return (totalBytes: len, mimeType: mime);
+    } catch (_) {
+      return (totalBytes: 0, mimeType: null);
+    }
+  }
+
   Future<UrlProbeResult> probeUrl(
     String rawUrl, {
     Map<String, String>? customHeaders,

@@ -203,7 +203,7 @@ class DownloadEngine {
         Connectivity().onConnectivityChanged.listen(_onConnectivityChanged);
 
     _uiTickTimer = Timer.periodic(
-      const Duration(milliseconds: 400),
+      const Duration(milliseconds: 250),
       (_) => _onPeriodicTick(),
     );
 
@@ -2272,9 +2272,14 @@ class DownloadEngine {
         sum += imm.downloadedBytes;
         immutableChunks.add(imm);
       }
-      final combinedDownloaded = sum + run.muxAudioDownloadedBytes;
+      final rawCombined = sum + run.muxAudioDownloadedBytes;
+      final monotonicDownloaded = run.serverIgnoredRange
+          ? rawCombined
+          : math.max(task.downloadedBytes, rawCombined);
       _tasksMap[id] = task.copyWith(
-        downloadedBytes: combinedDownloaded,
+        downloadedBytes: task.totalBytes > 0
+            ? monotonicDownloaded.clamp(0, task.totalBytes)
+            : monotonicDownloaded,
         chunks: immutableChunks,
       );
     } else if (run.muxCompletedVideoBytes > 0) {
@@ -2284,15 +2289,22 @@ class DownloadEngine {
           ? (run.muxCompletedVideoBytes + run.muxAudioTotalBytes)
           : math.max(task.totalBytes, combined);
       _tasksMap[id] = task.copyWith(
-        downloadedBytes: combined,
+        downloadedBytes:
+            math.max(task.downloadedBytes, combined).clamp(0, combinedTotal),
         totalBytes: combinedTotal,
       );
     } else if (run.singleStreamDownloaded > 0 || run.singleStreamTotal > 0) {
+      final nextTotal = run.singleStreamTotal > 0
+          ? run.singleStreamTotal
+          : math.max(task.totalBytes, run.singleStreamDownloaded);
+      final monotonicSingle = task.supportsRange
+          ? math.max(task.downloadedBytes, run.singleStreamDownloaded)
+          : run.singleStreamDownloaded;
       _tasksMap[id] = task.copyWith(
-        downloadedBytes: run.singleStreamDownloaded,
-        totalBytes: run.singleStreamTotal > 0
-            ? run.singleStreamTotal
-            : math.max(task.totalBytes, run.singleStreamDownloaded),
+        downloadedBytes: nextTotal > 0
+            ? monotonicSingle.clamp(0, nextTotal)
+            : monotonicSingle,
+        totalBytes: nextTotal,
       );
     }
   }

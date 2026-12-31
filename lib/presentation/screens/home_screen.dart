@@ -101,6 +101,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       if (!looksDownloadable) return;
       _lastPromptedClipboardUrl = url;
 
+      // Pre-warm quality extraction silently in the background so tapping 'تحميل الآن' opens in 0.0s!
+      if (isSocial) {
+        ref.read(mediaExtractorProvider).prefetchMedia(url);
+      }
+
       if (!mounted) return;
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
