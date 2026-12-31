@@ -41,12 +41,7 @@ class MediaExtractorManager {
     final clean = url.trim();
     if (clean.isEmpty || !isSocialMediaUrl(clean)) return;
     if (getCached(clean) != null || _inFlight.containsKey(clean)) return;
-    unawaited(extractMedia(clean).catchError((_) => const ExtractedMediaInfo(
-          originalUrl: '',
-          platform: SocialPlatform.generic,
-          title: '',
-          qualities: [],
-        )));
+    unawaited(extractMedia(clean).then<void>((_) {}, onError: (_) {}));
   }
 
   Future<ExtractedMediaInfo> extractMedia(
